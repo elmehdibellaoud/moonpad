@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" width="880" height="330" role="img" aria-label="MoonPad Architecture: Linux Host to Moonlight on iPad or Tablet">
+  <defs>
+    <linearGradient id="archBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="boxGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#162032"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="tabletGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0C4A6E"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <marker id="arrowSky" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#94A3B8"/>
+    </marker>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="0" y="0" width="880" height="330" rx="14" fill="url(#archBg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Linux Host container -->
+  <rect x="20" y="18" width="614" height="260" rx="12" fill="#0F172A" stroke="#334155" stroke-width="1" stroke-dasharray="5,4"/>
+  <text x="36" y="40" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" font-weight="700" letter-spacing="1.2">LINUX HOST</text>
+
+  <!-- Box 1: MoonPad CLI -->
+  <rect x="36" y="58" width="154" height="82" rx="8" fill="url(#boxGrad)" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="113" y="84" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="700">MoonPad CLI</text>
+  <text x="113" y="105" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">Tablet Presets</text>
+  <text x="113" y="121" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">Dynamic EDID 1.4</text>
+
+  <!-- Box 2: Virtual Display -->
+  <rect x="242" y="58" width="176" height="82" rx="8" fill="url(#boxGrad)" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="330" y="84" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="700">Virtual Display</text>
+  <text x="330" y="105" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">Hyprland / Sway headless</text>
+  <text x="330" y="121" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">DRM edid_override / VKMS</text>
+
+  <!-- Box 3: Sunshine -->
+  <rect x="470" y="58" width="148" height="82" rx="8" fill="url(#boxGrad)" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="544" y="84" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="700">Sunshine</text>
+  <text x="544" y="105" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">Silent KMS Capture</text>
+  <text x="544" y="121" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">VAAPI / NVENC / x264</text>
+
+  <!-- Box 4: Layout Engine -->
+  <rect x="218" y="186" width="224" height="74" rx="8" fill="url(#boxGrad)" stroke="#64748B" stroke-width="1.5"/>
+  <text x="330" y="211" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">Multi-DE Layout Engine</text>
+  <text x="330" y="231" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">GNOME · KDE · Hyprland</text>
+  <text x="330" y="247" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">Sway · wlroots · X11</text>
+
+  <!-- Arrow 1: CLI -> Virtual Display -->
+  <line x1="190" y1="99" x2="238" y2="99" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowSky)"/>
+  <text x="214" y="90" text-anchor="middle" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="9.5" font-weight="600">1. Create</text>
+
+  <!-- Arrow 2: CLI -> Layout Engine -->
+  <path d="M 132 140 L 132 223 L 214 223" fill="none" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arrowSlate)"/>
+  <text x="174" y="214" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">2. Position</text>
+
+  <!-- Arrow: Layout Engine -> Virtual Display -->
+  <line x1="330" y1="186" x2="330" y2="144" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arrowSlate)"/>
+  <text x="340" y="168" text-anchor="start" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">Scale &amp; place</text>
+
+  <!-- Arrow 3: Virtual Display -> Sunshine -->
+  <line x1="418" y1="99" x2="466" y2="99" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowSky)"/>
+  <text x="442" y="90" text-anchor="middle" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="9.5" font-weight="600">3. Capture</text>
+
+  <!-- Moonlight / Tablet Box -->
+  <rect x="716" y="52" width="144" height="134" rx="10" fill="url(#tabletGrad)" stroke="#38BDF8" stroke-width="2"/>
+  <!-- Minimal tablet icon -->
+  <rect x="763" y="70" width="50" height="34" rx="4" fill="#0F172A" stroke="#38BDF8" stroke-width="1.6"/>
+  <path d="M 792 81 A 7 7 0 1 0 792 93 A 5.2 5.2 0 1 1 792 81 Z" fill="#F8FAFC"/>
+  <text x="788" y="128" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Moonlight</text>
+  <text x="788" y="148" text-anchor="middle" fill="#BAE6FD" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">iPad / Tablet</text>
+  <text x="788" y="165" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">60–120Hz Stream</text>
+
+  <!-- Network Stream Arrow: Sunshine -> Moonlight -->
+  <line x1="618" y1="99" x2="711" y2="99" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowSky)"/>
+  <text x="666" y="88" text-anchor="middle" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" font-weight="700">LAN / Tailscale</text>
+
+  <!-- Return Hook Arrow: Moonlight -> MoonPad CLI -->
+  <path d="M 788 186 L 788 302 L 82 302 L 82 145" fill="none" stroke="#38BDF8" stroke-width="1.5" stroke-dasharray="4,4" marker-end="url(#arrowSky)"/>
+  <rect x="305" y="290" width="340" height="22" rx="11" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
+  <text x="475" y="305" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Optional: Sunshine prep-cmd hooks (auto-attach / detach)</text>
+</svg>

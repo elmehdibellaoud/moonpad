@@ -14,25 +14,9 @@
 
 ## How It Works
 
-```mermaid
-flowchart LR
-    subgraph Linux["Linux Host"]
-        CLI["MoonPad CLI<br/>presets + EDID 1.4"]
-        VD["Virtual Display<br/>Hyprland/Sway headless<br/>or DRM edid_override / VKMS"]
-        DE["Layout Engine<br/>GNOME / KDE / Hyprland<br/>Sway / wlroots / X11"]
-        SS["Sunshine<br/>KMS capture<br/>VAAPI / NVENC / x264"]
-
-        CLI -->|"1. Inject EDID / create output"| VD
-        CLI -->|"2. Position & scale"| DE
-        VD --> DE
-        VD -->|"3. Capture virtual output"| SS
-    end
-
-    ML["Moonlight<br/>iPad / Tablet<br/>60-120Hz"]
-
-    SS -->|"LAN / Tailscale"| ML
-    ML -.->|"prep-cmd hooks"| CLI
-```
+<p>
+  <img src="assets/architecture.svg" alt="MoonPad architecture: MoonPad CLI injects EDID or headless output, arranges desktop layout, and streams via Sunshine to Moonlight on iPad or tablet" width="100%" />
+</p>
 
 ### Display Modes
 
@@ -44,21 +28,9 @@ flowchart LR
 
 When configured with `moonpad install-app`, you never need to touch the Linux terminal:
 
-```mermaid
-sequenceDiagram
-    participant Tablet as Moonlight (iPad/Tablet)
-    participant Sunshine as Sunshine Server
-    participant MoonPad as MoonPad Hook
-    participant Desktop as DRM / Compositor
-
-    Tablet->>Sunshine: Launch "MoonPad Extended"
-    Sunshine->>MoonPad: do: moonpad hook start
-    MoonPad->>Desktop: Create virtual monitor & extend layout
-    Sunshine-->>Tablet: Stream virtual monitor (60-120Hz)
-    Tablet->>Sunshine: Disconnect / Quit session
-    Sunshine->>MoonPad: undo: moonpad hook stop
-    MoonPad->>Desktop: Remove virtual monitor & restore windows
-```
+<p>
+  <img src="assets/sidecar-lifecycle.svg" alt="Sidecar auto-attach lifecycle: Moonlight triggers Sunshine prep-cmd hooks to create and remove the virtual monitor automatically" width="100%" />
+</p>
 
 ---
 
