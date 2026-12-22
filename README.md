@@ -1,9 +1,8 @@
-<h1>
-  <img src="assets/logo.png" alt="MoonPad logo" width="40" align="absmiddle" />
-  &nbsp;MoonPad
-</h1>
-
-**Sidecar for Linux.** Turn any iPad or tablet into a 60–120Hz wireless secondary display for your Linux desktop using **Sunshine** and **Moonlight**, with no HDMI dummy plugs required.
+<div align="center">
+  <img src="assets/logo.png" alt="MoonPad logo" width="112" />
+  <h1>MoonPad</h1>
+  <p><strong>Sidecar for Linux.</strong> Turn any iPad or tablet into a 60–120Hz wireless secondary display for your Linux desktop using <strong>Sunshine</strong> and <strong>Moonlight</strong>, with no HDMI dummy plugs required.</p>
+</div>
 
 - **Dynamic EDID 1.4 (+ CEA-861) generator**: Builds spec-compliant CVT-RB timings on the fly for iPad/tablet aspect ratios (4:3, 16:10, custom `WxH@Hz`).
 - **Zero-hardware virtual displays**: Rootless headless outputs on Hyprland and Sway; kernel DRM `edid_override` (via atomic `write()`) or `vkms` on GNOME, KDE, wlroots, and X11.
