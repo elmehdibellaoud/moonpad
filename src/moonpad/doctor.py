@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from moonpad.audio_input import check_uinput_access, detect_audio_backend, list_audio_sinks
 from moonpad.config import MoonpadConfig, RuntimeState, xdg_config_home
 from moonpad.hardware import (
+    check_gnome_fractional_scaling,
+    check_native_wayland_virtual_support,
     check_vkms_status,
     detect_desktop_environment,
     detect_gpu_encoder,
@@ -23,12 +25,14 @@ from moonpad.sunshine import (
     check_sunshine_kms_caps,
     detect_sunshine_service,
     has_moonpad_apps,
+    probe_sunshine_output_name,
     read_sunshine_conf,
     sunshine_service_active,
     tailscale_ipv4,
 )
 from moonpad.usb import discover_usb_interfaces
 from moonpad.virtual_display import HELPER_BIN_PATH, SUDOERS_PATH, select_virtual_backend
+from moonpad.watch import watch_service_installed
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,16 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
                 name="Virtual Output",
                 status="PASS",
                 summary=f"Rootless compositor headless output via {vbackend.name}",
+            )
+        )
+    elif vbackend.name in ("gnome-native", "kde-native"):
+        nat = check_native_wayland_virtual_support(de)
+        checks.append(
+            CheckResult(
+                name="Native Virtual Monitor",
+                status="PASS" if nat.supported else "WARN",
+                summary=nat.detail,
+                hint="" if nat.supported else "Fall back to `--virtual-backend drm-edid` or `vkms`.",
             )
         )
     elif vbackend.name == "vkms":
@@ -266,7 +280,7 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
             )
         )
 
-    # 13. GNOME Software Cursor Fix
+    # 13. GNOME Software Cursor & Fractional Scaling Checks
     if de == "gnome":
         cursor_env = os.environ.get("MUTTER_DEBUG_DISABLE_HW_CURSORS") == "1"
         cursor_file = (xdg_config_home() / "environment.d" / "90-mutter-cursor.conf").exists()
@@ -281,6 +295,51 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
                 hint=""
                 if (cursor_env or cursor_file)
                 else "Run `moonpad setup` to set MUTTER_DEBUG_DISABLE_HW_CURSORS=1 so the cursor is visible.",
+            )
+        )
+        frac_on, frac_detail = check_gnome_fractional_scaling()
+        checks.append(
+            CheckResult(
+                name="GNOME Frac. Scaling",
+                status="PASS" if frac_on else "INFO",
+                summary="scale-monitor-framebuffer enabled" if frac_on else f"disabled ({frac_detail})",
+                hint=""
+                if frac_on
+                else "Run `moonpad setup --enable-fractional-scaling` for `--scale auto` / `1.25` / `1.5` on GNOME.",
+            )
+        )
+
+    # 13b. Native Rootless Virtual Support Hint (GNOME / KDE)
+    if de in ("gnome", "kde") and vbackend.name not in ("gnome-native", "kde-native"):
+        nat = check_native_wayland_virtual_support(de)
+        if nat.supported:
+            checks.append(
+                CheckResult(
+                    name="Rootless Virtual Opt.",
+                    status="INFO",
+                    summary=f"{nat.backend_name} available ({nat.detail})",
+                    hint=f"Optional: try `moonpad setup --virtual-backend {nat.backend_name}` for rootless monitors.",
+                )
+            )
+
+    # 13c. USB Watch Daemon
+    if watch_service_installed():
+        checks.append(
+            CheckResult(
+                name="USB Watch Service",
+                status="PASS",
+                summary="moonpad-watch.service installed (plug-and-play USB attach/detach)",
+            )
+        )
+
+    # 13d. Sunshine output_name probe
+    if virtual:
+        probe = probe_sunshine_output_name(virtual.name, conf_path=conf_path, connectors=connectors)
+        checks.append(
+            CheckResult(
+                name="Sunshine Output Probe",
+                status="INFO",
+                summary=probe.notes,
             )
         )
 

@@ -115,15 +115,21 @@ def pick_virtual_connector(
     connectors: list[DrmConnector],
     preferred: str = "auto",
     primary_name: str | None = None,
+    exclude_names: set[str] | None = None,
 ) -> DrmConnector | None:
     """Choose the best DRM connector for EDID override virtual display injection."""
+    excluded = set(exclude_names or ())
     if preferred and preferred != "auto":
         for c in connectors:
             if c.name == preferred:
                 return c
         return None
 
-    candidates = [c for c in connectors if not c.is_internal and c.name != primary_name]
+    candidates = [
+        c
+        for c in connectors
+        if not c.is_internal and c.name != primary_name and c.name not in excluded
+    ]
     if not candidates:
         return None
 
@@ -272,6 +278,145 @@ def check_vkms_status(
         loaded=loaded,
         configfs_available=configfs_available,
         module_available=module_available,
+    )
+
+
+@dataclass(frozen=True)
+class NativeWaylandVirtualInfo:
+    supported: bool
+    backend_name: str  # gnome-native | kde-native | none
+    detail: str
+
+
+def check_gnome_fractional_scaling() -> tuple[bool, str]:
+    """Check whether GNOME Mutter has `scale-monitor-framebuffer` experimental feature enabled."""
+    if not shutil.which("gsettings"):
+        return False, "gsettings not found"
+    proc = subprocess.run(
+        ["gsettings", "get", "org.gnome.mutter", "experimental-features"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, (proc.stderr or "unable to query org.gnome.mutter").strip()
+    out = proc.stdout.strip()
+    enabled = "scale-monitor-framebuffer" in out
+    return enabled, out
+
+
+def enable_gnome_fractional_scaling(*, dry_run: bool = False) -> list[str]:
+    """Enable `scale-monitor-framebuffer` in GNOME Mutter experimental-features without clobbering others."""
+    enabled, current = check_gnome_fractional_scaling()
+    if enabled:
+        return []
+    existing = re.findall(r"'([^']+)'", current)
+    if "scale-monitor-framebuffer" not in existing:
+        existing.append("scale-monitor-framebuffer")
+    value = "[" + ", ".join(f"'{item}'" for item in existing) + "]"
+    cmd = ["gsettings", "set", "org.gnome.mutter", "experimental-features", value]
+    if not dry_run and shutil.which("gsettings"):
+        subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return [" ".join(cmd)]
+
+
+def estimate_primary_logical_dpi(
+    primary_name: str | None = None,
+    *,
+    sys_drm: Path = Path("/sys/class/drm"),
+    primary_scale: float = 1.0,
+) -> float:
+    """Estimate the primary display's logical DPI from its sysfs EDID (falls back to 110 DPI)."""
+    from moonpad.edid import parse_edid
+
+    if sys_drm.exists():
+        connectors = discover_drm_connectors(sys_drm=sys_drm)
+        prim = pick_primary_connector(connectors, preferred=primary_name or "auto")
+        if prim:
+            edid_file = prim.status_path.parent / "edid"
+            try:
+                raw = edid_file.read_bytes()
+                if len(raw) >= 128 and len(raw) % 128 == 0:
+                    parsed = parse_edid(raw)
+                    if parsed.modes and parsed.width_cm > 0 and parsed.height_cm > 0:
+                        diag_in = ((parsed.width_cm ** 2 + parsed.height_cm ** 2) ** 0.5) / 2.54
+                        m = parsed.modes[0]
+                        px_diag = (m.width ** 2 + m.height ** 2) ** 0.5
+                        eff_scale = primary_scale if primary_scale > 0 else 1.0
+                        dpi = (px_diag / diag_in) / eff_scale
+                        if 50.0 <= dpi <= 300.0:
+                            return round(dpi, 1)
+            except (OSError, ValueError):
+                pass
+    return 110.0
+
+
+def _dbus_name_available(bus_name: str) -> bool:
+    if shutil.which("gdbus"):
+        proc = subprocess.run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.DBus",
+                "--object-path",
+                "/org/freedesktop/DBus",
+                "--method",
+                "org.freedesktop.DBus.NameHasOwner",
+                bus_name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return proc.returncode == 0 and "true" in proc.stdout.lower()
+    if shutil.which("busctl"):
+        proc = subprocess.run(
+            ["busctl", "--user", "status", bus_name],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return proc.returncode == 0
+    return False
+
+
+def check_native_wayland_virtual_support(de: str | None = None) -> NativeWaylandVirtualInfo:
+    """Check whether rootless native Wayland virtual monitors are available on GNOME or KDE."""
+    active_de = de or detect_desktop_environment()
+    if active_de == "gnome":
+        if _dbus_name_available("org.gnome.Mutter.ScreenCast"):
+            return NativeWaylandVirtualInfo(
+                supported=True,
+                backend_name="gnome-native",
+                detail="org.gnome.Mutter.ScreenCast (RecordVirtual) available on session D-Bus",
+            )
+        return NativeWaylandVirtualInfo(
+            supported=False,
+            backend_name="gnome-native",
+            detail="org.gnome.Mutter.ScreenCast not found on session D-Bus",
+        )
+    if active_de == "kde":
+        if _dbus_name_available("org.kde.KWin") and _dbus_name_available(
+            "org.freedesktop.portal.Desktop"
+        ):
+            return NativeWaylandVirtualInfo(
+                supported=True,
+                backend_name="kde-native",
+                detail="KWin + xdg-desktop-portal ScreenCast virtual output available",
+            )
+        return NativeWaylandVirtualInfo(
+            supported=False,
+            backend_name="kde-native",
+            detail="KWin ScreenCast portal not detected on session D-Bus",
+        )
+    return NativeWaylandVirtualInfo(
+        supported=False,
+        backend_name="none",
+        detail=f"Native GNOME/KDE ScreenCast backend not applicable for DE={active_de}",
     )
 
 

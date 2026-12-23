@@ -18,7 +18,7 @@ from moonpad.sunshine import detect_sunshine_service, sunshine_service_active, t
 from moonpad.usb import discover_usb_interfaces
 from moonpad.virtual_display import select_virtual_backend
 
-SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)
+SCALES: tuple[float | str, ...] = ("auto", 1.0, 1.25, 1.5, 1.75, 2.0)
 
 
 @dataclass
@@ -39,7 +39,7 @@ class TuiController:
     preset: str = "ipad-pro-13"
     position: str = "right"
     rotate: str = "normal"
-    scale: float = 1.0
+    scale: float | str = 1.0
     hdr: bool = False
     audio: str = "auto"
     status_message: str = "Ready. Press 1 (Extended), 2 (Only), 3 (Mirror), 0 (Off), or q (Quit)."
@@ -79,11 +79,19 @@ class TuiController:
         self.status_message = f"Selected rotation: {self.rotate}"
         return self.rotate
 
-    def adjust_scale(self, delta: int) -> float:
-        closest = min(range(len(SCALES)), key=lambda i: abs(SCALES[i] - self.scale))
-        new_idx = max(0, min(len(SCALES) - 1, closest + delta))
+    def adjust_scale(self, delta: int) -> float | str:
+        if isinstance(self.scale, str) and self.scale.lower() == "auto":
+            idx = 0
+        else:
+            fval = float(self.scale)
+            idx = min(
+                range(1, len(SCALES)),
+                key=lambda i: abs(float(SCALES[i]) - fval),
+            )
+        new_idx = max(0, min(len(SCALES) - 1, idx + delta))
         self.scale = SCALES[new_idx]
-        self.status_message = f"Selected scale: {self.scale:g}x"
+        label = "auto (Auto-DPI)" if self.scale == "auto" else f"{float(self.scale):g}x"
+        self.status_message = f"Selected scale: {label}"
         return self.scale
 
     def toggle_hdr(self) -> bool:
@@ -233,7 +241,8 @@ def _draw_dashboard(stdscr, ctrl: TuiController, cfg: MoonpadConfig) -> None:
     row += 1
     _safe_addstr(stdscr, row, 4, f"[r]   Rotation:  {ctrl.rotate}")
     row += 1
-    _safe_addstr(stdscr, row, 4, f"[+/-] Scale:     {ctrl.scale:g}x")
+    scale_label = "auto (Auto-DPI)" if ctrl.scale == "auto" else f"{float(ctrl.scale):g}x"
+    _safe_addstr(stdscr, row, 4, f"[+/-] Scale:     {scale_label}")
     row += 1
     _safe_addstr(stdscr, row, 4, f"[h]   HDR10:     {'ON (10-bit BT.2020)' if ctrl.hdr else 'OFF (8-bit sRGB)'}")
     row += 1

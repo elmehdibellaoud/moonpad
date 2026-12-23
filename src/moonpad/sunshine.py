@@ -9,11 +9,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from moonpad.config import xdg_config_home
-from moonpad.hardware import GpuEncoderInfo
+from moonpad.hardware import DrmConnector, GpuEncoderInfo
 
 DEFAULT_SUNSHINE_SERVICES = (
     "app-dev.lizardbyte.app.Sunshine.service",
@@ -204,14 +205,18 @@ def build_moonpad_app_entries(
     moonpad_bin: str,
     preset: str,
     position: str,
-    scale: float,
+    scale: float | str,
     *,
     rotate: str = "normal",
     hdr: bool = False,
     audio: str = "auto",
 ) -> list[dict[str, Any]]:
     """Construct Sunshine apps.json entries with Sidecar-style prep-cmd hooks."""
-    scale_arg = f" --scale {scale:g}" if abs(scale - 1.0) > 1e-3 else ""
+    if isinstance(scale, str) and scale.strip().lower() == "auto":
+        scale_arg = " --scale auto"
+    else:
+        fscale = float(scale)
+        scale_arg = f" --scale {fscale:g}" if abs(fscale - 1.0) > 1e-3 else ""
     rot_arg = f" --rotate {shlex.quote(rotate)}" if rotate and rotate != "normal" else ""
     hdr_arg = " --hdr" if hdr else ""
     audio_arg = f" --audio {shlex.quote(audio)}" if audio and audio != "auto" else ""
@@ -252,7 +257,7 @@ def upsert_moonpad_apps(
     moonpad_bin: str = "moonpad",
     preset: str = "ipad-pro-13",
     position: str = "right",
-    scale: float = 1.0,
+    scale: float | str = 1.0,
     rotate: str = "normal",
     hdr: bool = False,
     audio: str = "auto",
@@ -341,3 +346,164 @@ def tailscale_ipv4() -> str | None:
         return None
     first = proc.stdout.strip().splitlines()
     return first[0] if first else None
+
+
+@dataclass(frozen=True)
+class TuneProfile:
+    id: str
+    title: str
+    description: str
+    moonlight_bitrate_hint: str
+    common_keys: dict[str, str]
+    nvenc_keys: dict[str, str]
+    vaapi_keys: dict[str, str]
+
+
+SUNSHINE_TUNE_PROFILES: dict[str, TuneProfile] = {
+    "reading": TuneProfile(
+        id="reading",
+        title="Crisp Text / Coding & Docs",
+        description="High-clarity HEVC/AV1 with low QP and 4:4:4 chroma support for razor-sharp fonts.",
+        moonlight_bitrate_hint="40–80 Mbps (Wi-Fi 6 / 5GHz), HEVC or AV1",
+        common_keys={
+            "hevc_mode": "2",
+            "av1_mode": "2",
+            "qp": "20",
+            "min_threads": "2",
+            "fec_percentage": "20",
+            "lan_encryption_mode": "0",
+        },
+        nvenc_keys={"nvenc_preset": "4", "nvenc_twopass": "quarter_res"},
+        vaapi_keys={"vaapi_strict_rc_buffer": "disabled"},
+    ),
+    "promotion": TuneProfile(
+        id="promotion",
+        title="120Hz Low-Latency ProMotion",
+        description="Fastest frame pacing for 120Hz scrolling, stylus drawing, and video playback.",
+        moonlight_bitrate_hint="60–100 Mbps, 120 FPS, low-latency frame pacing",
+        common_keys={
+            "hevc_mode": "2",
+            "av1_mode": "2",
+            "qp": "26",
+            "min_threads": "2",
+            "fec_percentage": "10",
+            "lan_encryption_mode": "0",
+        },
+        nvenc_keys={"nvenc_preset": "1", "nvenc_twopass": "disabled"},
+        vaapi_keys={"vaapi_strict_rc_buffer": "disabled"},
+    ),
+    "battery": TuneProfile(
+        id="battery",
+        title="60Hz Battery Saver",
+        description="Lower encoder overhead and bandwidth for mobile/tethered laptop & tablet battery life.",
+        moonlight_bitrate_hint="15–30 Mbps, 60 FPS",
+        common_keys={
+            "hevc_mode": "2",
+            "qp": "28",
+            "min_threads": "1",
+            "fec_percentage": "20",
+        },
+        nvenc_keys={"nvenc_preset": "2", "nvenc_twopass": "disabled"},
+        vaapi_keys={"vaapi_strict_rc_buffer": "enabled"},
+    ),
+    "usb": TuneProfile(
+        id="usb",
+        title="Wired USB-C Ultra Quality",
+        description="Ultra-low QP and minimal FEC tuned for zero-jitter wired USB-C / Ethernet links.",
+        moonlight_bitrate_hint="100–150 Mbps over USB tethering / USB-C Ethernet",
+        common_keys={
+            "hevc_mode": "2",
+            "av1_mode": "2",
+            "qp": "16",
+            "min_threads": "2",
+            "fec_percentage": "5",
+            "lan_encryption_mode": "0",
+        },
+        nvenc_keys={"nvenc_preset": "4", "nvenc_twopass": "quarter_res"},
+        vaapi_keys={"vaapi_strict_rc_buffer": "disabled"},
+    ),
+}
+
+
+def list_tune_profiles() -> list[TuneProfile]:
+    return list(SUNSHINE_TUNE_PROFILES.values())
+
+
+def resolve_tune_profile(name: str) -> TuneProfile:
+    key = name.strip().lower()
+    if key in SUNSHINE_TUNE_PROFILES:
+        return SUNSHINE_TUNE_PROFILES[key]
+    available = ", ".join(SUNSHINE_TUNE_PROFILES.keys())
+    raise ValueError(f"Unknown Sunshine tune profile {name!r}. Choose one of [{available}].")
+
+
+def apply_tune_profile(
+    conf_path: Path,
+    profile_name: str,
+    gpu: GpuEncoderInfo,
+    *,
+    dry_run: bool = False,
+) -> tuple[TuneProfile, list[str]]:
+    """Apply a curated Sunshine quality/latency tuning profile to sunshine.conf."""
+    profile = resolve_tune_profile(profile_name)
+    updates = dict(profile.common_keys)
+    if gpu.encoder == "nvenc":
+        updates.update(profile.nvenc_keys)
+    elif gpu.encoder == "vaapi":
+        updates.update(profile.vaapi_keys)
+    actions = set_sunshine_keys(conf_path, updates, dry_run=dry_run)
+    return profile, actions
+
+
+@dataclass(frozen=True)
+class OutputNameProbe:
+    connector_name: str
+    configured_value: str
+    recommended_value: str
+    kms_index: int | None
+    notes: str
+
+
+def probe_sunshine_output_name(
+    connector_name: str,
+    *,
+    conf_path: Path | None = None,
+    connectors: list[DrmConnector] | None = None,
+) -> OutputNameProbe:
+    """Inspect Sunshine output_name format (connector name vs numeric KMS index)."""
+    conf = read_sunshine_conf(conf_path) if conf_path else {}
+    configured = conf.get("output_name", "")
+
+    connected = [c for c in (connectors or []) if c.status == "connected"]
+    kms_index: int | None = None
+    for idx, c in enumerate(connected):
+        if c.name == connector_name:
+            kms_index = idx
+            break
+
+    # Newer Sunshine KMS builds accept either numeric index (0, 1, ...) or DRM connector name;
+    # if user's sunshine.conf already uses numeric indices, preserve numeric style and warn clearly.
+    if configured.isdigit() and kms_index is not None:
+        return OutputNameProbe(
+            connector_name=connector_name,
+            configured_value=configured,
+            recommended_value=str(kms_index),
+            kms_index=kms_index,
+            notes=(
+                f"sunshine.conf uses numeric output_name={configured}. "
+                f"Connector {connector_name} maps to KMS display index {kms_index}."
+            ),
+        )
+
+    idx_note = f" (KMS index {kms_index})" if kms_index is not None else ""
+    return OutputNameProbe(
+        connector_name=connector_name,
+        configured_value=configured or "(unset)",
+        recommended_value=connector_name,
+        kms_index=kms_index,
+        notes=(
+            f"Recommended output_name = {connector_name}{idx_note}. "
+            "If your Sunshine build requires numeric indices under KMS, set `output_name = "
+            f"{kms_index if kms_index is not None else 1}`."
+        ),
+    )

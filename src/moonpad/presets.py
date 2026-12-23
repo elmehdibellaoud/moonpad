@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass
 
 from moonpad.edid import DisplayMode, generate_edid
+
+SCALE_STEPS = (1.0, 1.25, 1.5, 1.75, 2.0)
+DEFAULT_PRIMARY_LOGICAL_DPI = 110.0
 
 
 @dataclass(frozen=True)
@@ -25,6 +29,12 @@ class DevicePreset:
     @property
     def primary_mode(self) -> DisplayMode:
         return self.modes[0]
+
+    @property
+    def physical_ppi(self) -> float:
+        diag = self.diagonal_inches if self.diagonal_inches > 0 else 12.0
+        px_diag = math.hypot(self.primary_mode.width, self.primary_mode.height)
+        return px_diag / diag
 
     def build_edid(self, *, hdr: bool | None = None) -> bytes:
         use_hdr = self.hdr_default if hdr is None else hdr
@@ -288,3 +298,41 @@ def resolve_preset(
         f"Unknown preset {spec!r}. Choose 'auto', one of [{available}], "
         "or pass WxH@Hz (e.g. 2048x1536@60)."
     )
+
+
+def compute_auto_scale(
+    preset: DevicePreset,
+    *,
+    primary_logical_dpi: float = DEFAULT_PRIMARY_LOGICAL_DPI,
+    steps: tuple[float, ...] = SCALE_STEPS,
+) -> float:
+    """Compute optimal fractional scale to match the primary laptop display's logical DPI.
+
+    Uses the preset's physical PPI (`sqrt(w^2 + h^2) / diagonal_inches`) divided by
+    the primary panel's logical DPI, snapped to compositor-friendly steps.
+    """
+    base_dpi = primary_logical_dpi if primary_logical_dpi > 20 else DEFAULT_PRIMARY_LOGICAL_DPI
+    raw_scale = preset.physical_ppi / base_dpi
+    # Snap to nearest supported compositor scale step
+    return min(steps, key=lambda s: abs(s - raw_scale))
+
+
+def parse_scale_arg(value: str | float | None) -> float | str | None:
+    """Parse a CLI scale argument: 'auto' or a positive float."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        if not (0.5 <= fval <= 4.0):
+            raise ValueError(f"Scale must be between 0.5 and 4.0, got {fval}")
+        return fval
+    text = str(value).strip().lower()
+    if text == "auto":
+        return "auto"
+    try:
+        fval = float(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid scale {value!r}; expected 'auto' or a number like 1.5") from exc
+    if not (0.5 <= fval <= 4.0):
+        raise ValueError(f"Scale must be between 0.5 and 4.0, got {fval}")
+    return fval

@@ -5,10 +5,10 @@
 </div>
 
 - **Dynamic EDID 1.4 + CEA-861 (HDR10/BT.2020) + DisplayID 1.3 generator**: Builds spec-compliant CVT-RB timings on the fly for iPad/tablet aspect ratios, high-bandwidth modes >655.35 MHz (native iPad Pro 13" `2752x2064@120Hz`, `4K@120Hz`), and 10-bit HDR10 metadata.
-- **Zero-hardware virtual displays**: Rootless headless outputs on Hyprland and Sway; kernel DRM `edid_override` (via atomic `write()`) or managed **VKMS / VKMS ConfigFS** on GNOME, KDE, Niri, COSMIC, wlroots, and X11.
-- **Multi-DE layout engine with snapshots & rotation**: Positions, scales, and rotates (`normal`, `90`, `180`, `270`) the virtual screen across GNOME (`gdctl`), KDE (`kscreen-doctor`), Hyprland, Sway, Niri, COSMIC (`cosmic-randr`), wlroots (`wlr-randr`), and X11 (`xrandr`), preserving and restoring full multi-monitor setups on detach.
-- **One-tap Sidecar hooks with client auto-matching**: Adds `MoonPad Extended` and `MoonPad Tablet Only` to Sunshine's `apps.json`; pass `--preset auto` to dynamically match `SUNSHINE_CLIENT_WIDTH/HEIGHT/FPS/HDR` from whichever device connects.
-- **Wired USB-C, audio routing, lockout safeguards, TUI & Tray**: Includes `moonpad usb`, PipeWire/PulseAudio sink switching (`moonpad audio`), `/dev/uinput` touch/Apple Pencil checks, `moonpad only` confirmation rollback + sleep/resume recovery (`moonpad safeguard`), an interactive terminal dashboard (`moonpad ui`), and an optional GTK3 system tray (`moonpad tray`).
+- **Zero-hardware & rootless virtual displays**: Rootless headless outputs on Hyprland and Sway; rootless native Wayland virtual monitors (`gnome-native` via Mutter ScreenCast / `kde-native` on Plasma 6); kernel DRM `edid_override` (via atomic `write()`) or managed **VKMS / VKMS ConfigFS** across GNOME, KDE, Niri, COSMIC, wlroots, and X11.
+- **Multi-DE layout engine with Auto-DPI, snapshots & multi-tablet slots**: Positions, Auto-DPI scales (`--scale auto` + GNOME fractional scaling fix), and rotates (`normal`, `90`, `180`, `270`) one or more named virtual displays (`--name ipad`) across GNOME (`gdctl`), KDE (`kscreen-doctor`), Hyprland, Sway, Niri, COSMIC (`cosmic-randr`), wlroots (`wlr-randr`), and X11 (`xrandr`), restoring full multi-monitor layouts on detach.
+- **One-tap Sidecar hooks, tuning profiles & setup wizard**: Adds `MoonPad Extended` and `MoonPad Tablet Only` to Sunshine's `apps.json` (`--preset auto`), includes curated Sunshine quality/latency profiles (`moonpad tune`), and a 60-second guided setup (`moonpad wizard`).
+- **Plug-and-play USB-C watch, audio routing, safeguards, TUI, Tray & completions**: Includes `moonpad usb`, `moonpad watch` (auto-attach on USB plug + Sunshine crash recovery), PipeWire/PulseAudio sink switching (`moonpad audio`), `/dev/uinput` touch/Apple Pencil checks, `moonpad only` rollback + sleep recovery (`moonpad safeguard`), `moonpad ui` TUI, optional GTK3 tray (`moonpad tray`), and shell completions (`moonpad completion`).
 - **Zero PyPI dependencies**: Pure Python 3.10+ standard library.
 
 ---
@@ -70,9 +70,13 @@ uv tool install --editable .
    moonpad doctor
    ```
 
-2. **Run one-time setup** (configures Sunshine KMS capture, hardware encoder, GNOME cursor fix, defaults, and optional helper/recovery):
+2. **Run one-time setup** (interactive wizard or non-interactive flags):
    ```bash
-   moonpad setup --preset ipad-pro-13 --position right
+   # Guided 60-second interactive setup wizard
+   moonpad wizard
+
+   # Or configure via CLI flags
+   moonpad setup --preset ipad-pro-13 --position right --scale auto
    ```
 
 3. **Control your wireless or wired display:**
@@ -80,9 +84,16 @@ uv tool install --editable .
    # Extended display (uses saved defaults)
    moonpad on
 
-   # Portrait mode, 120Hz OLED HDR, scaling, and audio routing
-   moonpad on --preset ipad-pro-13-native-120 --position left --rotate 90 --scale 1.5 --hdr --audio tablet
-   moonpad on --preset 2048x1536@60
+   # Auto-DPI scaling, portrait mode, 120Hz OLED HDR, and audio routing
+   moonpad on --preset ipad-pro-13-native-120 --position left --rotate 90 --scale auto --hdr --audio tablet
+
+   # Multi-tablet named slots
+   moonpad on --name ipad --position right --preset ipad-pro-13
+   moonpad on --name phone --position left --preset fhd-16x9
+   moonpad off ipad     # or: moonpad off --all
+
+   # Apply curated Sunshine quality/latency tuning profiles
+   moonpad tune apply reading    # reading | promotion | battery | usb
 
    # Tablet-only mode (with interactive 15s lockout-rollback prompt)
    moonpad only
@@ -124,7 +135,7 @@ moonpad install-app --remove
 
 ---
 
-## Wired USB-C Mode & Safeguards
+## Wired USB-C Mode, Watch Daemon & Safeguards
 
 ```bash
 # Detect USB tethering / USB-C Ethernet IPs (iPad ipheth, Android RNDIS/NCM) & ADB/iOS tools
@@ -134,8 +145,14 @@ moonpad usb status
 moonpad usb start --android
 moonpad usb stop
 
+# Plug-and-play USB watch daemon (auto-attach on USB plug + Sunshine crash recovery)
+moonpad watch install
+
 # Install rootless user systemd sleep/resume safeguard (restores laptop panel if sleeping in `only` mode)
 moonpad safeguard install
+
+# Enable shell tab completions (bash / zsh / fish)
+source <(moonpad completion bash)
 ```
 
 ---
@@ -146,8 +163,8 @@ moonpad safeguard install
 | --- | --- | --- | --- |
 | Hyprland | Native headless output | `hyprctl` | Rootless |
 | Sway | Native headless output | `swaymsg` | Rootless |
-| GNOME Wayland | DRM `edid_override` / VKMS | `gdctl` | Helper or `sudo` |
-| KDE Plasma | DRM `edid_override` / VKMS | `kscreen-doctor` | Helper or `sudo` |
+| GNOME Wayland | `gnome-native` (ScreenCast) / DRM `edid_override` / VKMS | `gdctl` | Rootless (`gnome-native`) or Helper/`sudo` |
+| KDE Plasma | `kde-native` (KWin) / DRM `edid_override` / VKMS | `kscreen-doctor` | Rootless (`kde-native`) or Helper/`sudo` |
 | Niri | DRM `edid_override` / VKMS | `niri msg` | Helper or `sudo` |
 | COSMIC | DRM `edid_override` / VKMS | `cosmic-randr` | Helper or `sudo` |
 | wlroots | DRM `edid_override` / VKMS | `wlr-randr` | Helper or `sudo` |
@@ -185,15 +202,19 @@ Run `moonpad presets` to see additional secondary modes included in each EDID.
 | `moonpad doctor [--json]` | Audit GPU encoder, DRM/VKMS, `/dev/uinput`, audio, safeguards, and Sunshine |
 | `moonpad presets` | List built-in tablet display presets |
 | `moonpad setup` | Configure Sunshine KMS capture, encoder, cursor fix, defaults, helper, and safeguard |
-| `moonpad on` | Enable extended virtual display (`--preset`, `--position`, `--rotate`, `--scale`, `--hdr`, `--audio`) |
+| `moonpad wizard [--dry-run]` | Interactive 60-second setup wizard |
+| `moonpad on` | Enable extended virtual display (`--preset`, `--position`, `--rotate`, `--scale auto`, `--hdr`, `--audio`, `--name`) |
 | `moonpad only` | Switch to virtual tablet display only (with `--confirm-timeout` lockout rollback) |
 | `moonpad mirror` | Tear down virtual display and stream primary screen directly |
-| `moonpad off` | Disable virtual display, restore multi-monitor layout & audio sink |
-| `moonpad status` | Show active session state, USB wired link, Sunshine config, and DRM connectors |
-| `moonpad install-app` | Install or `--remove` Sidecar apps in Sunshine `apps.json` (supports `--preset auto`) |
+| `moonpad off [name\|--all]` | Disable named slot or all virtual displays, restoring layout & audio sink |
+| `moonpad status` | Show active slots, USB wired link, services, Sunshine config, and DRM connectors |
+| `moonpad install-app` | Install or `--remove` Sidecar apps in Sunshine `apps.json` (`--preset auto`, `--scale auto`) |
+| `moonpad tune [list\|apply <profile>\|--probe-output]` | Apply Sunshine quality/latency profiles (`reading\|promotion\|battery\|usb`) or probe `output_name` |
 | `moonpad usb [status\|start\|stop]` | Wired USB-C tethering/Ethernet discovery, Android `adb reverse`, and iOS `iproxy` |
+| `moonpad watch [run\|status\|install\|remove]` | Plug-and-play USB-C attach/detach daemon & Sunshine crash recovery |
 | `moonpad audio [list\|set\|route]` | Inspect or switch PipeWire / PulseAudio sinks (`auto\|laptop\|tablet`) |
 | `moonpad safeguard [status\|install\|remove]` | Manage sleep/resume lockout recovery service |
+| `moonpad completion <bash\|zsh\|fish>` | Print zero-dependency shell tab-completion script |
 | `moonpad ui` | Interactive terminal dashboard (curses TUI) |
 | `moonpad tray` | Optional desktop system tray indicator (GTK3 + AppIndicator3) |
 | `moonpad edid <spec> [--hdr]` | Generate, export (`-o file.bin`), or inspect (`--inspect-file`) EDID/DisplayID binaries |

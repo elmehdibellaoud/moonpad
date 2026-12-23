@@ -32,11 +32,11 @@ class MoonpadConfig:
     preset: str = "ipad-pro-13"
     position: str = "right"  # left | right | above | below
     rotate: str = "normal"  # normal | 90 | 180 | 270
-    scale: float = 1.0
+    scale: float | str = 1.0  # float (e.g. 1.5) or "auto"
     hdr: bool = False
     audio: str = "auto"  # auto | laptop | tablet
     confirm_timeout: int = 15  # seconds for `moonpad only` rollback safety (0 disables)
-    virtual_backend: str = "auto"  # auto | drm-edid | hyprland | sway | vkms
+    virtual_backend: str = "auto"  # auto | drm-edid | vkms | gnome-native | kde-native | hyprland | sway
     layout_backend: str = "auto"  # auto | gnome | kde | hyprland | sway | niri | cosmic | wlr-randr | x11
     connector: str = "auto"  # e.g., HDMI-A-1 or auto
     primary_display: str = "auto"  # e.g., eDP-1 or auto
@@ -76,7 +76,10 @@ class MoonpadConfig:
 
 @dataclass
 class RuntimeState:
-    """Tracks the currently active virtual display session so `off` restores cleanly."""
+    """Tracks active virtual display session(s) so `off` restores cleanly.
+
+    Supports both legacy single-session fields and multi-tablet named slots in `sessions`.
+    """
 
     active: bool = False
     mode: str = ""  # extend | only | mirror
@@ -89,7 +92,65 @@ class RuntimeState:
     previous_sunshine_output: str = ""
     previous_audio_sink: str = ""
     layout_snapshot: dict[str, Any] = field(default_factory=dict)
+    sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def all_sessions(self) -> dict[str, dict[str, Any]]:
+        """Return active named sessions, synthesizing 'default' for legacy state files."""
+        if self.sessions:
+            return dict(self.sessions)
+        if self.active and self.virtual_connector:
+            return {
+                "default": {
+                    "mode": self.mode,
+                    "preset": self.preset,
+                    "virtual_backend": self.virtual_backend,
+                    "layout_backend": self.layout_backend,
+                    "virtual_connector": self.virtual_connector,
+                    "logical_virtual_output": self.logical_virtual_output,
+                    "extra": dict(self.extra),
+                }
+            }
+        return {}
+
+    def active_connectors(self) -> set[str]:
+        return {
+            str(s.get("virtual_connector", ""))
+            for s in self.all_sessions().values()
+            if s.get("virtual_connector")
+        }
+
+    def upsert_session(self, name: str, entry: dict[str, Any]) -> None:
+        slot = (name or "default").strip() or "default"
+        sessions = self.all_sessions()
+        sessions[slot] = dict(entry)
+        self.sessions = sessions
+        self._sync_primary_fields()
+
+    def remove_session(self, name: str) -> dict[str, Any] | None:
+        slot = (name or "default").strip() or "default"
+        sessions = self.all_sessions()
+        removed = sessions.pop(slot, None)
+        self.sessions = sessions
+        self._sync_primary_fields()
+        return removed
+
+    def _sync_primary_fields(self) -> None:
+        if not self.sessions:
+            self.active = False
+            self.mode = ""
+            self.preset = ""
+            self.virtual_connector = ""
+            self.logical_virtual_output = ""
+            return
+        last = list(self.sessions.values())[-1]
+        self.active = True
+        self.mode = str(last.get("mode", ""))
+        self.preset = str(last.get("preset", ""))
+        self.virtual_backend = str(last.get("virtual_backend", self.virtual_backend))
+        self.layout_backend = str(last.get("layout_backend", self.layout_backend))
+        self.virtual_connector = str(last.get("virtual_connector", ""))
+        self.logical_virtual_output = str(last.get("logical_virtual_output", ""))
 
     @classmethod
     def load(cls, path: Path | None = None) -> "RuntimeState":

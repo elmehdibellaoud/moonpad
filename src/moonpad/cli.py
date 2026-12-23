@@ -24,13 +24,17 @@ from moonpad.audio_input import (
     restore_audio_routing,
     set_default_sink,
 )
+from moonpad.completion import generate_completion
 from moonpad.config import MoonpadConfig, RuntimeState
 from moonpad.doctor import run_doctor
 from moonpad.edid import edid_to_base64, parse_edid
 from moonpad.hardware import (
+    check_gnome_fractional_scaling,
     detect_desktop_environment,
     detect_gpu_encoder,
     discover_drm_connectors,
+    enable_gnome_fractional_scaling,
+    estimate_primary_logical_dpi,
     pick_primary_connector,
     pick_virtual_connector,
 )
@@ -40,7 +44,13 @@ from moonpad.layout import (
     LayoutError,
     select_layout_backend,
 )
-from moonpad.presets import list_presets, resolve_client_preset, resolve_preset
+from moonpad.presets import (
+    compute_auto_scale,
+    list_presets,
+    parse_scale_arg,
+    resolve_client_preset,
+    resolve_preset,
+)
 from moonpad.safeguard import (
     check_stale_session,
     confirm_or_rollback,
@@ -49,10 +59,13 @@ from moonpad.safeguard import (
     sleep_recovery_installed,
 )
 from moonpad.sunshine import (
+    apply_tune_profile,
     check_sunshine_kms_caps,
     configure_gnome_cursor_fix,
     configure_vaapi_dropin,
     detect_sunshine_service,
+    list_tune_profiles,
+    probe_sunshine_output_name,
     read_sunshine_conf,
     remove_moonpad_apps,
     restart_sunshine,
@@ -76,6 +89,14 @@ from moonpad.virtual_display import (
     install_drm_helper,
     select_virtual_backend,
 )
+from moonpad.watch import (
+    WatchCallbacks,
+    install_watch_service,
+    remove_watch_service,
+    run_watch_loop,
+    watch_service_installed,
+)
+from moonpad.wizard import run_wizard
 
 
 def _supports_color() -> bool:
@@ -104,13 +125,17 @@ def _cmd_presets(_args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
     print(f"  {'-' * 24} {'-' * 16} {'-' * 9} {'-' * 45}")
     for p in list_presets():
         hdr_tag = " [HDR]" if p.hdr_default else ""
-        print(f"  {p.id:<24} {p.primary_mode.label:<16} {p.aspect_label:<9} {p.display_name}{hdr_tag}")
+        print(
+            f"  {p.id:<24} {p.primary_mode.label:<16} {p.aspect_label:<9} "
+            f"{p.display_name}{hdr_tag}"
+        )
         extra = ", ".join(m.label for m in p.modes[1:])
         if extra:
             print(f"  {'':<24} {'':<16} {'':<9} Additional modes: {extra}")
-    print("\nDynamic & custom presets are also accepted anywhere a preset is expected:")
+    print("\nDynamic & custom options:")
     print("  --preset auto           Auto-match SUNSHINE_CLIENT_WIDTH/HEIGHT/FPS/HDR")
     print("  --preset 2048x1536@60   Custom resolution & refresh rate (supports 4K@120 via DisplayID)")
+    print("  --scale auto            Auto-DPI fractional scaling matching your laptop panel")
     return 0
 
 
@@ -223,13 +248,33 @@ def _resolve_preset_and_hdr(
     return preset, hdr
 
 
+def _resolve_effective_scale(
+    scale_spec: float | str,
+    preset,
+    primary_name: str,
+    lbackend,
+    *,
+    dry_run: bool = False,
+) -> tuple[float, bool]:
+    """Resolve float or 'auto' scale spec into a concrete scale factor. Returns `(scale, was_auto)`."""
+    if isinstance(scale_spec, str) and scale_spec.strip().lower() == "auto":
+        prim_scale = 1.0
+        if not dry_run:
+            geom = lbackend.get_output_geometry(primary_name)
+            if geom and geom.scale > 0:
+                prim_scale = geom.scale
+        dpi = estimate_primary_logical_dpi(primary_name, primary_scale=prim_scale)
+        return compute_auto_scale(preset, primary_logical_dpi=dpi), True
+    return float(scale_spec), False
+
+
 def _activate_virtual(
     cfg: MoonpadConfig,
     *,
     mode: str,
     preset_spec: str,
     position: str,
-    scale: float,
+    scale: float | str,
     connector: str,
     restart_service: bool,
     non_interactive: bool,
@@ -237,17 +282,24 @@ def _activate_virtual(
     rotate: str = "normal",
     hdr: bool | None = None,
     audio: str = "auto",
+    slot_name: str = "default",
 ) -> int:
+    slot = (slot_name or "default").strip() or "default"
     preset, use_hdr = _resolve_preset_and_hdr(preset_spec, cfg, hdr)
     primary = _resolve_primary_name(cfg)
     vbackend = select_virtual_backend(cfg.virtual_backend)
     lbackend = select_layout_backend(cfg.layout_backend)
+    eff_scale, scale_auto = _resolve_effective_scale(
+        scale, preset, primary, lbackend, dry_run=dry_run
+    )
 
-    # Preserve pre-session state when re-applying (e.g. changing preset/position while active)
+    # Preserve original pre-session state when re-applying or adding a second named tablet slot
     existing = RuntimeState.load()
     conf_path = cfg.resolved_sunshine_conf()
     prev_conf = read_sunshine_conf(conf_path)
-    if existing.active:
+    existing_sessions = existing.all_sessions()
+
+    if existing.active or existing_sessions:
         prev_output = existing.previous_sunshine_output or primary
         prev_audio = existing.previous_audio_sink
         layout_snapshot = existing.layout_snapshot
@@ -256,9 +308,22 @@ def _activate_virtual(
         prev_audio = ""
         layout_snapshot = {} if dry_run else lbackend.capture_snapshot()
 
+    # Avoid stealing a connector already owned by a *different* named slot
+    other_connectors = {
+        str(s.get("virtual_connector", ""))
+        for sname, s in existing_sessions.items()
+        if sname != slot and s.get("virtual_connector")
+    }
+
     extras = []
+    if slot != "default":
+        extras.append(f"slot={slot}")
     if rotate != "normal":
         extras.append(f"rotate={rotate}")
+    if scale_auto:
+        extras.append(f"auto-scale={eff_scale:g}x")
+    elif abs(eff_scale - 1.0) > 1e-3:
+        extras.append(f"scale={eff_scale:g}x")
     if use_hdr:
         extras.append("HDR10")
     extra_str = f" [{', '.join(extras)}]" if extras else ""
@@ -275,6 +340,8 @@ def _activate_virtual(
         dry_run=dry_run,
         non_interactive=non_interactive,
         hdr=use_hdr,
+        exclude_connectors=other_connectors,
+        slot_name=slot,
     )
     if dry_run:
         for cmd in vres.commands:
@@ -287,7 +354,7 @@ def _activate_virtual(
             primary,
             vres.connector_name,
             preset.primary_mode,
-            scale=scale,
+            scale=eff_scale,
             rotate=rotate,
             dry_run=dry_run,
         )
@@ -297,7 +364,7 @@ def _activate_virtual(
             vres.connector_name,
             position,
             preset.primary_mode,
-            scale=scale,
+            scale=eff_scale,
             rotate=rotate,
             dry_run=dry_run,
             snapshot=layout_snapshot,
@@ -306,7 +373,6 @@ def _activate_virtual(
         for cmd in lres.commands:
             print(f"  [dry-run] {cmd}")
 
-    # Optional PipeWire / PulseAudio sink routing
     audio_prev, audio_cmds = apply_audio_routing(audio, dry_run=dry_run)
     if not prev_audio and audio_prev and audio_cmds:
         prev_audio = audio_prev
@@ -314,19 +380,29 @@ def _activate_virtual(
         for cmd in audio_cmds:
             print(f"  [dry-run] {cmd}")
 
-    # Save runtime state so `off` / `hook stop` restores cleanly
+    # Save/update multi-slot RuntimeState so `off [slot]` / `off --all` restores cleanly
     state = RuntimeState(
-        active=True,
-        mode=mode,
-        preset=preset.id,
-        virtual_backend=vbackend.name,
-        layout_backend=lbackend.name,
-        virtual_connector=vres.connector_name,
-        logical_virtual_output=lres.virtual_output,
         primary_output=primary,
         previous_sunshine_output=prev_output,
         previous_audio_sink=prev_audio,
         layout_snapshot=layout_snapshot,
+        sessions=dict(existing_sessions),
+        extra=dict(vres.extra),
+    )
+    state.upsert_session(
+        slot,
+        {
+            "mode": mode,
+            "preset": preset.id,
+            "position": position,
+            "rotate": rotate,
+            "scale": eff_scale,
+            "virtual_backend": vbackend.name,
+            "layout_backend": lbackend.name,
+            "virtual_connector": vres.connector_name,
+            "logical_virtual_output": lres.virtual_output,
+            "extra": dict(vres.extra),
+        },
     )
     if not dry_run:
         state.save()
@@ -349,7 +425,7 @@ def _activate_virtual(
 
     print(
         f">>> Ready! Virtual output '{vres.connector_name}' ({lres.virtual_output}) "
-        f"is active in '{mode}' mode."
+        f"is active in '{mode}' mode (slot='{slot}')."
     )
     return 0
 
@@ -360,82 +436,138 @@ def _deactivate_virtual(
     restart_service: bool,
     non_interactive: bool,
     dry_run: bool,
+    slot_name: str | None = None,
+    disable_all: bool = False,
 ) -> int:
     state = RuntimeState.load()
     primary = state.primary_output or _resolve_primary_name(cfg)
-    vbackend = select_virtual_backend(state.virtual_backend or cfg.virtual_backend)
-    lbackend = select_layout_backend(state.layout_backend or cfg.layout_backend)
+    sessions = state.all_sessions()
 
-    virtual_conn = state.virtual_connector
-    if not virtual_conn and vbackend.name in ("drm-edid", "vkms"):
-        connectors = discover_drm_connectors()
-        guess = pick_virtual_connector(connectors, cfg.connector, primary_name=primary)
-        virtual_conn = guess.name if guess else ""
+    # Determine which slot(s) to tear down
+    if disable_all or not slot_name:
+        target_slots = list(sessions.keys()) if sessions else []
+    else:
+        if slot_name not in sessions:
+            avail = ", ".join(sessions.keys()) or "(none)"
+            raise ValueError(f"No active MoonPad slot named {slot_name!r} (active: {avail}).")
+        target_slots = [slot_name]
 
-    print(f">>> Restoring primary display ({primary}) and tearing down virtual display...")
+    closing_all = not sessions or (set(target_slots) >= set(sessions.keys()))
 
-    lcmds = lbackend.apply_restore(
-        primary,
-        state.logical_virtual_output or virtual_conn or None,
-        dry_run=dry_run,
-        snapshot=state.layout_snapshot or None,
-    )
-    if dry_run:
-        for cmd in lcmds:
-            print(f"  [dry-run] {cmd}")
+    if closing_all:
+        print(f">>> Restoring primary display ({primary}) and tearing down virtual display(s)...")
+    else:
+        print(f">>> Tearing down virtual display slot(s): {', '.join(target_slots)}...")
 
-    if virtual_conn:
-        vcmds = vbackend.disable(
-            virtual_conn,
-            dry_run=dry_run,
-            non_interactive=non_interactive,
-        )
-        if dry_run:
-            for cmd in vcmds:
-                print(f"  [dry-run] {cmd}")
+    if target_slots:
+        for sname in target_slots:
+            sinfo = sessions[sname]
+            vb = select_virtual_backend(sinfo.get("virtual_backend") or cfg.virtual_backend)
+            lb = select_layout_backend(sinfo.get("layout_backend") or cfg.layout_backend)
+            vconn = str(sinfo.get("virtual_connector", ""))
+            lout = str(sinfo.get("logical_virtual_output", "") or vconn)
+            sextra = sinfo.get("extra") if isinstance(sinfo.get("extra"), dict) else {}
 
-    if state.previous_audio_sink:
-        acmds = restore_audio_routing(state.previous_audio_sink, dry_run=dry_run)
-        if dry_run:
-            for cmd in acmds:
-                print(f"  [dry-run] {cmd}")
-
-    revert_output = state.previous_sunshine_output or primary
-    if revert_output == virtual_conn:
-        revert_output = primary
-
-    conf_path = cfg.resolved_sunshine_conf()
-    conf_actions = set_sunshine_keys(
-        conf_path,
-        {"output_name": revert_output},
-        dry_run=dry_run,
-    )
-    if dry_run:
-        for act in conf_actions:
-            print(f"  [dry-run] {act}")
-
-    if restart_service:
-        svc = detect_sunshine_service(cfg.sunshine_service)
-        if dry_run or sunshine_service_active(svc):
-            svc_cmds = restart_sunshine(svc, enable=False, dry_run=dry_run)
+            if closing_all:
+                lcmds = lb.apply_restore(
+                    primary,
+                    lout or None,
+                    dry_run=dry_run,
+                    snapshot=state.layout_snapshot or None,
+                )
+            else:
+                lcmds = lb.apply_restore(primary, lout or None, dry_run=dry_run, snapshot=None)
             if dry_run:
-                for cmd in svc_cmds:
+                for cmd in lcmds:
                     print(f"  [dry-run] {cmd}")
 
-    if not dry_run:
-        state.clear()
+            if vconn:
+                vcmds = vb.disable(
+                    vconn,
+                    dry_run=dry_run,
+                    non_interactive=non_interactive,
+                    extra=sextra,
+                )
+                if dry_run:
+                    for cmd in vcmds:
+                        print(f"  [dry-run] {cmd}")
+            state.remove_session(sname)
+    else:
+        # Fallback teardown when state.json wasn't present (e.g. --dry-run or manual cleanup)
+        vb = select_virtual_backend(state.virtual_backend or cfg.virtual_backend)
+        lb = select_layout_backend(state.layout_backend or cfg.layout_backend)
+        virtual_conn = state.virtual_connector
+        if not virtual_conn and vb.name in ("drm-edid", "vkms"):
+            connectors = discover_drm_connectors()
+            guess = pick_virtual_connector(connectors, cfg.connector, primary_name=primary)
+            virtual_conn = guess.name if guess else ""
 
-    print(">>> Virtual display disabled and primary display restored.")
+        lcmds = lb.apply_restore(
+            primary,
+            state.logical_virtual_output or virtual_conn or None,
+            dry_run=dry_run,
+            snapshot=state.layout_snapshot or None,
+        )
+        if dry_run:
+            for cmd in lcmds:
+                print(f"  [dry-run] {cmd}")
+        if virtual_conn:
+            vcmds = vb.disable(
+                virtual_conn,
+                dry_run=dry_run,
+                non_interactive=non_interactive,
+                extra=state.extra,
+            )
+            if dry_run:
+                for cmd in vcmds:
+                    print(f"  [dry-run] {cmd}")
+
+    if closing_all:
+        if state.previous_audio_sink:
+            acmds = restore_audio_routing(state.previous_audio_sink, dry_run=dry_run)
+            if dry_run:
+                for cmd in acmds:
+                    print(f"  [dry-run] {cmd}")
+
+        revert_output = state.previous_sunshine_output or primary
+        if revert_output in state.active_connectors():
+            revert_output = primary
+        conf_actions = set_sunshine_keys(
+            cfg.resolved_sunshine_conf(),
+            {"output_name": revert_output},
+            dry_run=dry_run,
+        )
+        if dry_run:
+            for act in conf_actions:
+                print(f"  [dry-run] {act}")
+
+        if restart_service:
+            svc = detect_sunshine_service(cfg.sunshine_service)
+            if dry_run or sunshine_service_active(svc):
+                svc_cmds = restart_sunshine(svc, enable=False, dry_run=dry_run)
+                if dry_run:
+                    for cmd in svc_cmds:
+                        print(f"  [dry-run] {cmd}")
+
+        if not dry_run:
+            state.clear()
+        print(">>> Virtual display disabled and primary display restored.")
+    else:
+        if not dry_run:
+            state.save()
+        remaining = ", ".join(state.all_sessions().keys())
+        print(f">>> Slot(s) disabled. Remaining active slots: {remaining}")
     return 0
 
 
 def _cmd_on(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    scale_val = parse_scale_arg(args.scale) if args.scale is not None else cfg.scale
     return _activate_virtual(
         cfg,
         mode="extend",
         preset_spec=args.preset or cfg.preset,
         position=args.position or cfg.position,
-        scale=args.scale if args.scale is not None else cfg.scale,
+        scale=scale_val if scale_val is not None else 1.0,
         rotate=args.rotate or cfg.rotate,
         hdr=args.hdr,
         audio=args.audio or cfg.audio,
@@ -443,16 +575,19 @@ def _cmd_on(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         restart_service=not args.no_restart,
         non_interactive=False,
         dry_run=args.dry_run,
+        slot_name=args.name or "default",
     )
 
 
 def _cmd_only(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    scale_val = parse_scale_arg(args.scale) if args.scale is not None else cfg.scale
+    slot = args.name or "default"
     rc = _activate_virtual(
         cfg,
         mode="only",
         preset_spec=args.preset or cfg.preset,
         position=cfg.position,
-        scale=args.scale if args.scale is not None else cfg.scale,
+        scale=scale_val if scale_val is not None else 1.0,
         rotate=args.rotate or cfg.rotate,
         hdr=args.hdr,
         audio=args.audio or cfg.audio,
@@ -460,6 +595,7 @@ def _cmd_only(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         restart_service=not args.no_restart,
         non_interactive=False,
         dry_run=args.dry_run,
+        slot_name=slot,
     )
     if rc != 0 or args.dry_run or args.no_confirm:
         return rc
@@ -477,6 +613,8 @@ def _cmd_only(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
                 restart_service=not args.no_restart,
                 non_interactive=False,
                 dry_run=False,
+                slot_name=slot,
+                disable_all=True,
             ),
         )
     return rc
@@ -488,6 +626,8 @@ def _cmd_off(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         restart_service=not args.no_restart,
         non_interactive=False,
         dry_run=args.dry_run,
+        slot_name=args.name,
+        disable_all=bool(args.all or not args.name),
     )
 
 
@@ -499,6 +639,7 @@ def _cmd_mirror(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
             restart_service=False,
             non_interactive=False,
             dry_run=args.dry_run,
+            disable_all=True,
         )
     primary = _resolve_primary_name(cfg)
     conf_path = cfg.resolved_sunshine_conf()
@@ -525,7 +666,9 @@ def _cmd_setup(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     if args.rotate:
         cfg.rotate = args.rotate
     if args.scale is not None:
-        cfg.scale = args.scale
+        parsed_scale = parse_scale_arg(args.scale)
+        if parsed_scale is not None:
+            cfg.scale = parsed_scale
     if args.hdr is not None:
         cfg.hdr = args.hdr
     if args.audio:
@@ -562,6 +705,16 @@ def _cmd_setup(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     if de == "gnome":
         paths = configure_gnome_cursor_fix(dry_run=args.dry_run)
         print(f"  - GNOME KMS software cursor fix: {', '.join(str(p) for p in paths)}")
+        want_frac = args.enable_fractional_scaling or (
+            cfg.scale == "auto"
+            or (isinstance(cfg.scale, (int, float)) and abs(float(cfg.scale) - round(float(cfg.scale))) > 1e-3)
+        )
+        if want_frac:
+            frac_on, _ = check_gnome_fractional_scaling()
+            if not frac_on:
+                fcmds = enable_gnome_fractional_scaling(dry_run=args.dry_run)
+                for fc in fcmds:
+                    print(f"  - GNOME fractional scaling: {fc}")
 
     if args.install_helper:
         user = getpass.getuser()
@@ -607,6 +760,11 @@ def _cmd_setup(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     return 0
 
 
+def _cmd_wizard(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    run_wizard(cfg, dry_run=args.dry_run)
+    return 0
+
+
 def _cmd_install_app(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     apps_path = cfg.resolved_sunshine_apps()
     if args.remove:
@@ -628,7 +786,7 @@ def _cmd_install_app(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
 
     position = args.position or cfg.position
     rotate = args.rotate or cfg.rotate
-    scale = args.scale if args.scale is not None else cfg.scale
+    scale = parse_scale_arg(args.scale) if args.scale is not None else cfg.scale
     hdr = cfg.hdr if args.hdr is None else args.hdr
     audio = args.audio or cfg.audio
     moonpad_bin = shutil.which("moonpad") or str(Path.home() / ".local" / "bin" / "moonpad")
@@ -638,7 +796,7 @@ def _cmd_install_app(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         moonpad_bin=moonpad_bin,
         preset=preset_id,
         position=position,
-        scale=scale,
+        scale=scale if scale is not None else 1.0,
         rotate=rotate,
         hdr=hdr,
         audio=audio,
@@ -647,10 +805,9 @@ def _cmd_install_app(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     print(f">>> Installed 'MoonPad Extended' and 'MoonPad Tablet Only' in {apps_path}")
     print(
         f"    Preset: {preset_desc}, position: {position}, rotate: {rotate}, "
-        f"hdr: {'on' if hdr else 'off'}, audio: {audio}"
+        f"scale: {scale}, hdr: {'on' if hdr else 'off'}, audio: {audio}"
     )
 
-    # Also point Sunshine output_name to the virtual connector so Moonlight captures it directly
     vbackend = select_virtual_backend(cfg.virtual_backend)
     if vbackend.name in ("drm-edid", "vkms"):
         connectors = discover_drm_connectors()
@@ -684,12 +841,13 @@ def _cmd_install_app(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
 
 def _cmd_hook(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     if args.hook_action == "start":
+        scale_val = parse_scale_arg(args.scale) if args.scale is not None else cfg.scale
         return _activate_virtual(
             cfg,
             mode=args.mode,
             preset_spec=args.preset or cfg.preset,
             position=args.position or cfg.position,
-            scale=args.scale if args.scale is not None else cfg.scale,
+            scale=scale_val if scale_val is not None else 1.0,
             rotate=args.rotate or cfg.rotate,
             hdr=True if args.hdr else None,
             audio=args.audio or cfg.audio,
@@ -704,12 +862,68 @@ def _cmd_hook(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
             restart_service=False,
             non_interactive=True,
             dry_run=args.dry_run,
+            disable_all=True,
         )
+    return 2
+
+
+def _cmd_tune(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    if args.probe_output:
+        connectors = discover_drm_connectors()
+        prim = pick_primary_connector(connectors, cfg.primary_display)
+        virt = pick_virtual_connector(
+            connectors, cfg.connector, primary_name=prim.name if prim else None
+        )
+        target = virt.name if virt else (cfg.connector if cfg.connector != "auto" else "HDMI-A-1")
+        probe = probe_sunshine_output_name(
+            target, conf_path=cfg.resolved_sunshine_conf(), connectors=connectors
+        )
+        print("Sunshine Output Name Probe\n")
+        print(f"  Connector:   {probe.connector_name}")
+        print(f"  Configured:  {probe.configured_value}")
+        print(f"  Recommended: {probe.recommended_value}")
+        if probe.kms_index is not None:
+            print(f"  KMS Index:   {probe.kms_index}")
+        print(f"  Notes:       {probe.notes}")
+        return 0
+
+    action = args.tune_action or "list"
+    if action == "list":
+        print("Available Sunshine quality & latency tuning profiles:\n")
+        print(f"  {'PROFILE':<12} {'TITLE':<30} RECOMMENDED MOONLIGHT BITRATE")
+        print(f"  {'-' * 12} {'-' * 30} {'-' * 42}")
+        for p in list_tune_profiles():
+            print(f"  {p.id:<12} {p.title:<30} {p.moonlight_bitrate_hint}")
+            print(f"  {'':<12} {p.description}")
+        print("\nApply with: moonpad tune apply <profile>")
+        return 0
+
+    if action == "apply":
+        gpu = detect_gpu_encoder()
+        prof, actions = apply_tune_profile(
+            cfg.resolved_sunshine_conf(),
+            args.profile,
+            gpu,
+            dry_run=args.dry_run,
+        )
+        print(f">>> Applying Sunshine tune profile '{prof.id}' ({prof.title}) for {gpu.vendor}/{gpu.encoder}:")
+        for act in actions:
+            print(f"  {'[dry-run] ' if args.dry_run else ''}{act}")
+        print(f"    Moonlight tip: {prof.moonlight_bitrate_hint}")
+        if not args.no_restart:
+            svc = detect_sunshine_service(cfg.sunshine_service)
+            svc_cmds = restart_sunshine(svc, enable=False, dry_run=args.dry_run)
+            if args.dry_run:
+                for sc in svc_cmds:
+                    print(f"  [dry-run] {sc}")
+        return 0
+
     return 2
 
 
 def _cmd_status(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     state = RuntimeState.load()
+    sessions = state.all_sessions()
     svc = detect_sunshine_service(cfg.sunshine_service)
     active = sunshine_service_active(svc)
     conf = read_sunshine_conf(cfg.resolved_sunshine_conf())
@@ -719,19 +933,22 @@ def _cmd_status(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     stale = check_stale_session(state, connectors)
 
     print(f"MoonPad v{__version__} Status\n")
-    if state.active:
-        print(
-            f"  Session:    ACTIVE ({state.mode}, preset={state.preset}, "
-            f"virtual={state.virtual_connector} [{state.virtual_backend}])"
-        )
+    if sessions:
+        print(f"  Session:    ACTIVE ({len(sessions)} slot(s))")
+        for sname, sinfo in sessions.items():
+            print(
+                f"    - [{sname}] mode={sinfo.get('mode')} | preset={sinfo.get('preset')} | "
+                f"virtual={sinfo.get('virtual_connector')} [{sinfo.get('virtual_backend')}]"
+            )
         if stale.stale:
             print(f"  WARNING:    Stale session detected — {stale.reason} Run `moonpad off`.")
     else:
         print("  Session:    inactive")
 
+    scale_str = "auto" if cfg.scale == "auto" else f"{float(cfg.scale):g}"
     print(
         f"  Defaults:   preset={cfg.preset}, position={cfg.position}, rotate={cfg.rotate}, "
-        f"scale={cfg.scale:g}, hdr={'on' if cfg.hdr else 'off'}, audio={cfg.audio}"
+        f"scale={scale_str}, hdr={'on' if cfg.hdr else 'off'}, audio={cfg.audio}"
     )
     print(
         f"  Sunshine:   {svc} ({'active' if active else 'inactive'}) | "
@@ -739,7 +956,10 @@ def _cmd_status(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         f"encoder={conf.get('encoder', 'default')} | "
         f"output={conf.get('output_name', 'default')}"
     )
-    print(f"  Safeguard:  {'installed' if sleep_recovery_installed() else 'not installed'}")
+    print(
+        f"  Services:   safeguard={'installed' if sleep_recovery_installed() else 'not installed'} | "
+        f"usb-watch={'installed' if watch_service_installed() else 'not installed'}"
+    )
     if usb_ifaces:
         usb_str = ", ".join(f"{i.name}={i.ipv4 or 'no-ip'} ({i.kind})" for i in usb_ifaces)
         print(f"  USB Wired:  {usb_str}")
@@ -775,11 +995,15 @@ def _cmd_usb(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
             print("    - iPad/iOS: Enable USB Personal Hotspot or use a USB-C Ethernet adapter")
             print("    - Android:  Enable Settings -> USB Tethering (RNDIS/NCM)")
 
-        print(f"\n  ADB (Android):   {'available' if st.has_adb else 'not installed'}"
-              + (f" | devices: {', '.join(st.adb_devices)}" if st.adb_devices else " | no devices"))
-        print(f"  iOS Tools:       iproxy={'yes' if st.has_iproxy else 'no'}, "
-              f"idevice_id={'yes' if st.has_idevice_id else 'no'}"
-              + (f" | devices: {', '.join(st.ios_devices)}" if st.ios_devices else ""))
+        print(
+            f"\n  ADB (Android):   {'available' if st.has_adb else 'not installed'}"
+            + (f" | devices: {', '.join(st.adb_devices)}" if st.adb_devices else " | no devices")
+        )
+        print(
+            f"  iOS Tools:       iproxy={'yes' if st.has_iproxy else 'no'}, "
+            f"idevice_id={'yes' if st.has_idevice_id else 'no'}"
+            + (f" | devices: {', '.join(st.ios_devices)}" if st.ios_devices else "")
+        )
         return 0
 
     if action == "start":
@@ -865,6 +1089,73 @@ def _cmd_safeguard(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
     return 2
 
 
+def _cmd_watch(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    action = args.watch_action or "status"
+    if action == "status":
+        installed = watch_service_installed()
+        print(f"USB Plug-and-Play Watch Service: {'INSTALLED' if installed else 'not installed'}")
+        if not installed:
+            print("  Run `moonpad watch install` to auto-attach/detach when a USB-C tablet connects.")
+        return 0
+    if action == "install":
+        moonpad_bin = shutil.which("moonpad") or "moonpad"
+        cmds = install_watch_service(moonpad_bin, dry_run=args.dry_run)
+        for cmd in cmds:
+            print(f"  {'[dry-run] ' if args.dry_run else ''}{cmd}")
+        print(">>> USB plug-and-play watch service installed.")
+        return 0
+    if action == "remove":
+        cmds = remove_watch_service(dry_run=args.dry_run)
+        for cmd in cmds:
+            print(f"  {'[dry-run] ' if args.dry_run else ''}{cmd}")
+        print(">>> USB plug-and-play watch service removed.")
+        return 0
+    if action == "run":
+        callbacks = WatchCallbacks(
+            on_attach=lambda _kind: _activate_virtual(
+                cfg,
+                mode="extend",
+                preset_spec=cfg.preset,
+                position=cfg.position,
+                scale=cfg.scale,
+                rotate=cfg.rotate,
+                hdr=cfg.hdr,
+                audio=cfg.audio,
+                connector=cfg.connector,
+                restart_service=True,
+                non_interactive=True,
+                dry_run=args.dry_run,
+            ),
+            on_detach=lambda: _deactivate_virtual(
+                cfg,
+                restart_service=True,
+                non_interactive=True,
+                dry_run=args.dry_run,
+                disable_all=True,
+            ),
+            on_recover=lambda _reason: _deactivate_virtual(
+                cfg,
+                restart_service=False,
+                non_interactive=True,
+                dry_run=args.dry_run,
+                disable_all=True,
+            ),
+        )
+        return run_watch_loop(
+            cfg,
+            callbacks,
+            interval=args.interval,
+            once=args.once,
+            dry_run=args.dry_run,
+        )
+    return 2
+
+
+def _cmd_completion(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
+    print(generate_completion(args.shell), end="")
+    return 0
+
+
 def _cmd_ui(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     def _do_extend(ctrl: TuiController) -> str:
         _activate_virtual(
@@ -906,7 +1197,9 @@ def _cmd_ui(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         return "Mirroring primary display."
 
     def _do_off(_ctrl: TuiController) -> str:
-        _deactivate_virtual(cfg, restart_service=True, non_interactive=False, dry_run=False)
+        _deactivate_virtual(
+            cfg, restart_service=True, non_interactive=False, dry_run=False, disable_all=True
+        )
         return "Virtual display disabled; primary restored."
 
     def _do_save(ctrl: TuiController) -> str:
@@ -964,7 +1257,7 @@ def _cmd_tray(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         ),
         on_mirror=lambda c: _cmd_mirror(argparse.Namespace(dry_run=False), c),
         on_off=lambda c: _deactivate_virtual(
-            c, restart_service=True, non_interactive=True, dry_run=False
+            c, restart_service=True, non_interactive=True, dry_run=False, disable_all=True
         ),
     )
 
@@ -1003,19 +1296,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--preset", help="Default preset ID, 'auto', or WxH@Hz")
     p_setup.add_argument("--position", choices=VALID_POSITIONS, help="Default extended display placement")
     p_setup.add_argument("--rotate", choices=VALID_ROTATIONS, help="Default virtual display rotation")
-    p_setup.add_argument("--scale", type=float, help="Default fractional/integer display scale")
+    p_setup.add_argument("--scale", help="Default scale ('auto' for Auto-DPI, or float like 1.5)")
     p_setup.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable 10-bit HDR10 EDID by default")
     p_setup.add_argument("--audio", choices=VALID_AUDIO_MODES, help="Default audio routing (auto|laptop|tablet)")
     p_setup.add_argument("--connector", help="Force a specific DRM connector (e.g. HDMI-A-1)")
     p_setup.add_argument(
         "--virtual-backend",
-        choices=("auto", "drm-edid", "vkms", "hyprland", "sway"),
+        choices=("auto", "drm-edid", "vkms", "native", "gnome-native", "kde-native", "hyprland", "sway"),
         help="Default virtual display backend",
     )
     p_setup.add_argument(
         "--layout-backend",
         choices=("auto", "gnome", "kde", "hyprland", "sway", "niri", "cosmic", "wlr-randr", "x11"),
         help="Default desktop layout backend",
+    )
+    p_setup.add_argument(
+        "--enable-fractional-scaling",
+        action="store_true",
+        help="Enable GNOME `scale-monitor-framebuffer` experimental feature",
     )
     p_setup.add_argument(
         "--install-helper",
@@ -1035,14 +1333,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--dry-run", action="store_true", help="Preview changes without modifying system")
     p_setup.set_defaults(func=_cmd_setup)
 
+    # wizard
+    p_wiz = sub.add_parser("wizard", help="Interactive 60-second setup wizard")
+    p_wiz.add_argument("--dry-run", action="store_true", help="Preview wizard actions without modifying system")
+    p_wiz.set_defaults(func=_cmd_wizard)
+
     # on
     p_on = sub.add_parser("on", help="Enable extended virtual tablet display and stream it via Sunshine")
     p_on.add_argument("-p", "--preset", help="Preset ID, 'auto', or custom WxH@Hz")
     p_on.add_argument("--position", choices=VALID_POSITIONS, help="Placement relative to primary display")
     p_on.add_argument("--rotate", choices=VALID_ROTATIONS, help="Virtual display rotation (normal|90|180|270)")
-    p_on.add_argument("--scale", type=float, help="Display scale factor (e.g. 1.0, 1.5, 2.0)")
+    p_on.add_argument("--scale", help="Display scale ('auto' for Auto-DPI, or 1.0, 1.5, 2.0)")
     p_on.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable 10-bit HDR10 EDID")
     p_on.add_argument("--audio", choices=VALID_AUDIO_MODES, help="Audio sink routing (auto|laptop|tablet)")
+    p_on.add_argument("--name", help="Named virtual display slot for multi-tablet setups (default: 'default')")
     p_on.add_argument("--connector", help="DRM connector or headless output name")
     p_on.add_argument("--no-restart", action="store_true", help="Do not restart Sunshine systemd service")
     p_on.add_argument("--dry-run", action="store_true", help="Print commands without executing")
@@ -1052,9 +1356,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_only = sub.add_parser("only", help="Switch to virtual tablet display only (disable laptop screen)")
     p_only.add_argument("-p", "--preset", help="Preset ID, 'auto', or custom WxH@Hz")
     p_only.add_argument("--rotate", choices=VALID_ROTATIONS, help="Virtual display rotation (normal|90|180|270)")
-    p_only.add_argument("--scale", type=float, help="Display scale factor")
+    p_only.add_argument("--scale", help="Display scale ('auto' for Auto-DPI, or float)")
     p_only.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable 10-bit HDR10 EDID")
     p_only.add_argument("--audio", choices=VALID_AUDIO_MODES, help="Audio sink routing (auto|laptop|tablet)")
+    p_only.add_argument("--name", help="Named virtual display slot (default: 'default')")
     p_only.add_argument("--connector", help="DRM connector or headless output name")
     p_only.add_argument(
         "--confirm-timeout",
@@ -1072,13 +1377,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_mir.set_defaults(func=_cmd_mirror)
 
     # off
-    p_off = sub.add_parser("off", help="Disable virtual display and restore primary screen")
+    p_off = sub.add_parser("off", help="Disable virtual display(s) and restore primary screen")
+    p_off.add_argument("name", nargs="?", help="Optional named slot to disable (omit to disable all)")
+    p_off.add_argument("--all", action="store_true", help="Disable all active virtual display slots")
     p_off.add_argument("--no-restart", action="store_true", help="Do not restart Sunshine systemd service")
     p_off.add_argument("--dry-run", action="store_true", help="Print commands without executing")
     p_off.set_defaults(func=_cmd_off)
 
     # status
-    p_st = sub.add_parser("status", help="Show active session, Sunshine config, USB link, and DRM connectors")
+    p_st = sub.add_parser("status", help="Show active slots, Sunshine config, USB link, and DRM connectors")
     p_st.set_defaults(func=_cmd_status)
 
     # install-app
@@ -1089,7 +1396,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("-p", "--preset", help="Preset ID, 'auto' (match Moonlight client), or custom WxH@Hz")
     p_app.add_argument("--position", choices=VALID_POSITIONS, help="Placement relative to primary display")
     p_app.add_argument("--rotate", choices=VALID_ROTATIONS, help="Virtual display rotation")
-    p_app.add_argument("--scale", type=float, help="Display scale factor")
+    p_app.add_argument("--scale", help="Display scale ('auto' or float)")
     p_app.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None, help="Include --hdr in Sunshine hook")
     p_app.add_argument("--audio", choices=VALID_AUDIO_MODES, help="Audio routing mode in Sunshine hook")
     p_app.add_argument("--remove", action="store_true", help="Remove MoonPad entries from apps.json")
@@ -1104,7 +1411,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hs.add_argument("--preset", help="Preset ID, 'auto', or custom WxH@Hz")
     p_hs.add_argument("--position", choices=VALID_POSITIONS)
     p_hs.add_argument("--rotate", choices=VALID_ROTATIONS)
-    p_hs.add_argument("--scale", type=float)
+    p_hs.add_argument("--scale", help="Scale ('auto' or float)")
     p_hs.add_argument("--hdr", action="store_true")
     p_hs.add_argument("--audio", choices=VALID_AUDIO_MODES)
     p_hs.add_argument("--connector")
@@ -1114,6 +1421,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_he = hsub.add_parser("stop", help="Detach virtual display after stream ends")
     p_he.add_argument("--dry-run", action="store_true")
     p_he.set_defaults(func=_cmd_hook)
+
+    # tune
+    p_tune = sub.add_parser("tune", help="Apply Sunshine quality/latency profiles or probe output_name")
+    p_tune.add_argument("--probe-output", action="store_true", help="Probe Sunshine output_name connector vs KMS index")
+    tsub = p_tune.add_subparsers(dest="tune_action")
+    tsub.add_parser("list", help="List available Sunshine tuning profiles")
+    p_ta = tsub.add_parser("apply", help="Apply a tuning profile to sunshine.conf")
+    p_ta.add_argument("profile", help="Profile ID (reading|promotion|battery|usb)")
+    p_ta.add_argument("--no-restart", action="store_true", help="Do not restart Sunshine after tuning")
+    p_ta.add_argument("--dry-run", action="store_true")
+    p_tune.set_defaults(func=_cmd_tune)
 
     # usb
     p_usb = sub.add_parser("usb", help="Wired USB-C streaming helpers (USB tethering/Ethernet, adb reverse, iproxy)")
@@ -1150,6 +1468,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_sgr = ssub.add_parser("remove", help="Disable & remove sleep/resume recovery watcher")
     p_sgr.add_argument("--dry-run", action="store_true")
     p_sg.set_defaults(func=_cmd_safeguard)
+
+    # watch
+    p_wt = sub.add_parser("watch", help="Plug-and-play USB-C watch daemon & Sunshine crash recovery")
+    wsub = p_wt.add_subparsers(dest="watch_action")
+    wsub.add_parser("status", help="Show USB watch service status")
+    p_wr = wsub.add_parser("run", help="Run USB-C plug/unplug & crash-recovery loop in foreground")
+    p_wr.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds")
+    p_wr.add_argument("--once", action="store_true", help="Run a single poll tick and exit")
+    p_wr.add_argument("--dry-run", action="store_true")
+    p_wi = wsub.add_parser("install", help="Install & enable user systemd moonpad-watch.service")
+    p_wi.add_argument("--dry-run", action="store_true")
+    p_wrm = wsub.add_parser("remove", help="Disable & remove moonpad-watch.service")
+    p_wrm.add_argument("--dry-run", action="store_true")
+    p_wt.set_defaults(func=_cmd_watch)
+
+    # completion
+    p_cmp = sub.add_parser("completion", help="Print shell completion script (bash, zsh, or fish)")
+    p_cmp.add_argument("shell", choices=("bash", "zsh", "fish"))
+    p_cmp.set_defaults(func=_cmd_completion)
 
     # ui
     p_ui = sub.add_parser("ui", help="Launch interactive terminal dashboard (TUI)")

@@ -15,14 +15,18 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from moonpad.edid import edid_to_base64
 from moonpad.hardware import (
     DrmConnector,
+    check_native_wayland_virtual_support,
     check_vkms_status,
     detect_desktop_environment,
     discover_drm_connectors,
@@ -141,8 +145,9 @@ else:
 @dataclass
 class VirtualDisplayResult:
     backend: str
-    connector_name: str  # e.g. HDMI-A-1, Virtual-1, or HEADLESS-2
+    connector_name: str  # e.g. HDMI-A-1, Virtual-1, Meta-0, or HEADLESS-2
     commands: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 class VirtualDisplayError(RuntimeError):
@@ -296,6 +301,8 @@ class VirtualDisplayBackend:
         dry_run: bool = False,
         non_interactive: bool = False,
         hdr: bool | None = None,
+        exclude_connectors: set[str] | None = None,
+        slot_name: str = "default",
     ) -> VirtualDisplayResult:
         raise NotImplementedError
 
@@ -304,6 +311,7 @@ class VirtualDisplayBackend:
         connector_name: str,
         dry_run: bool = False,
         non_interactive: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> list[str]:
         raise NotImplementedError
 
@@ -314,21 +322,27 @@ class DrmEdidBackend(VirtualDisplayBackend):
     name = "drm-edid"
 
     def _resolve_connector(
-        self, connector: str, primary_connector: str | None
+        self,
+        connector: str,
+        primary_connector: str | None,
+        exclude_connectors: set[str] | None = None,
     ) -> DrmConnector:
         connectors = discover_drm_connectors()
         if not primary_connector or primary_connector == "auto":
             prim = pick_primary_connector(connectors)
             primary_connector = prim.name if prim else None
         chosen = pick_virtual_connector(
-            connectors, preferred=connector, primary_name=primary_connector
+            connectors,
+            preferred=connector,
+            primary_name=primary_connector,
+            exclude_names=exclude_connectors,
         )
         if not chosen:
             names = ", ".join(c.name for c in connectors) or "(none)"
             raise VirtualDisplayError(
                 f"No suitable unused DRM connector found (requested={connector!r}, available: {names}). "
                 "If your laptop has no physical HDMI/DP ports, set `virtual_backend = vkms` "
-                "or load VKMS (`sudo modprobe vkms`)."
+                "or `gnome-native` / `kde-native`."
             )
         return chosen
 
@@ -382,8 +396,12 @@ class DrmEdidBackend(VirtualDisplayBackend):
         dry_run: bool = False,
         non_interactive: bool = False,
         hdr: bool | None = None,
+        exclude_connectors: set[str] | None = None,
+        slot_name: str = "default",
     ) -> VirtualDisplayResult:
-        conn = self._resolve_connector(connector, primary_connector)
+        conn = self._resolve_connector(
+            connector, primary_connector, exclude_connectors=exclude_connectors
+        )
         edid_bytes = preset.build_edid(hdr=hdr)
         edid_b64 = edid_to_base64(edid_bytes)
 
@@ -409,6 +427,7 @@ class DrmEdidBackend(VirtualDisplayBackend):
         connector_name: str,
         dry_run: bool = False,
         non_interactive: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> list[str]:
         connectors = discover_drm_connectors()
         conn = next((c for c in connectors if c.name == connector_name), None)
@@ -433,13 +452,16 @@ class VkmsVirtualBackend(DrmEdidBackend):
             return []
         return ["sudo", "-n"] if non_interactive else ["sudo"]
 
-    def _find_vkms_connector(self, preferred: str = "auto") -> DrmConnector | None:
+    def _find_vkms_connector(
+        self, preferred: str = "auto", exclude_connectors: set[str] | None = None
+    ) -> DrmConnector | None:
+        excluded = set(exclude_connectors or ())
         connectors = discover_drm_connectors()
         if preferred and preferred != "auto":
             for c in connectors:
                 if c.name == preferred:
                     return c
-        vkms_conns = [c for c in connectors if c.is_vkms]
+        vkms_conns = [c for c in connectors if c.is_vkms and c.name not in excluded]
         return vkms_conns[0] if vkms_conns else None
 
     def enable(
@@ -450,6 +472,8 @@ class VkmsVirtualBackend(DrmEdidBackend):
         dry_run: bool = False,
         non_interactive: bool = False,
         hdr: bool | None = None,
+        exclude_connectors: set[str] | None = None,
+        slot_name: str = "default",
     ) -> VirtualDisplayResult:
         commands: list[str] = []
         status = check_vkms_status()
@@ -512,9 +536,10 @@ class VkmsVirtualBackend(DrmEdidBackend):
         connector_name: str,
         dry_run: bool = False,
         non_interactive: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> list[str]:
         cmds = super().disable(
-            connector_name, dry_run=dry_run, non_interactive=non_interactive
+            connector_name, dry_run=dry_run, non_interactive=non_interactive, extra=extra
         )
         configfs_dev = VKMS_CONFIGFS_ROOT / VKMS_DEVICE_NAME
         if dry_run or configfs_dev.exists():
@@ -562,8 +587,16 @@ class HyprlandVirtualBackend(VirtualDisplayBackend):
         dry_run: bool = False,
         non_interactive: bool = False,
         hdr: bool | None = None,
+        exclude_connectors: set[str] | None = None,
+        slot_name: str = "default",
     ) -> VirtualDisplayResult:
-        output_name = "MOONPAD-1" if connector in ("", "auto") else connector
+        if connector not in ("", "auto"):
+            output_name = connector
+        elif slot_name and slot_name != "default":
+            safe_slot = re.sub(r"[^A-Za-z0-9_-]", "", slot_name).upper() or "2"
+            output_name = f"MOONPAD-{safe_slot}"
+        else:
+            output_name = "MOONPAD-1"
         create_cmd = ["hyprctl", "output", "create", "headless", output_name]
         mode = preset.primary_mode
         mon_cmd = [
@@ -587,6 +620,7 @@ class HyprlandVirtualBackend(VirtualDisplayBackend):
         connector_name: str,
         dry_run: bool = False,
         non_interactive: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> list[str]:
         cmd = ["hyprctl", "output", "remove", connector_name]
         _run(cmd, dry_run=dry_run)
@@ -621,6 +655,8 @@ class SwayVirtualBackend(VirtualDisplayBackend):
         dry_run: bool = False,
         non_interactive: bool = False,
         hdr: bool | None = None,
+        exclude_connectors: set[str] | None = None,
+        slot_name: str = "default",
     ) -> VirtualDisplayResult:
         before = set() if dry_run else self._list_headless_outputs()
         create_cmd = ["swaymsg", "create_output"]
@@ -663,10 +699,261 @@ class SwayVirtualBackend(VirtualDisplayBackend):
         connector_name: str,
         dry_run: bool = False,
         non_interactive: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> list[str]:
         cmd = ["swaymsg", "output", connector_name, "unplug"]
         _run(cmd, dry_run=dry_run)
         return [shlex.join(cmd)]
+
+
+# Rootless GNOME Mutter ScreenCast virtual monitor session holder
+_GNOME_VIRTUAL_HOLDER_SCRIPT = """
+import signal, sys, time
+import gi
+from gi.repository import Gio, GLib
+
+width, height, refresh = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+sc = Gio.DBusProxy.new_sync(
+    bus, Gio.DBusProxyFlags.NONE, None,
+    "org.gnome.Mutter.ScreenCast",
+    "/org/gnome/Mutter/ScreenCast",
+    "org.gnome.Mutter.ScreenCast",
+    None,
+)
+sess_path = sc.call_sync("CreateSession", GLib.Variant("(a{sv})", ({},)), Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+sess = Gio.DBusProxy.new_sync(
+    bus, Gio.DBusProxyFlags.NONE, None,
+    "org.gnome.Mutter.ScreenCast", sess_path, "org.gnome.Mutter.ScreenCast.Session", None
+)
+props = {
+    "cursor-mode": GLib.Variant("u", 1),
+    "is-platform": GLib.Variant("b", False),
+}
+stream_path = sess.call_sync(
+    "RecordVirtual", GLib.Variant("(a{sv})", (props,)), Gio.DBusCallFlags.NONE, -1, None
+).unpack()[0]
+sess.call_sync("Start", None, Gio.DBusCallFlags.NONE, -1, None)
+print(f"READY {sess_path} {stream_path}", flush=True)
+
+running = True
+def _stop(_sig, _frame):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+while running:
+    time.sleep(0.25)
+try:
+    sess.call_sync("Stop", None, Gio.DBusCallFlags.NONE, -1, None)
+except Exception:
+    pass
+""".strip()
+
+
+class GnomeNativeVirtualBackend(VirtualDisplayBackend):
+    """Rootless GNOME Wayland virtual monitor via org.gnome.Mutter.ScreenCast RecordVirtual."""
+
+    name = "gnome-native"
+
+    def _list_gdctl_monitors(self) -> set[str]:
+        if not shutil.which("gdctl"):
+            return set()
+        proc = subprocess.run(["gdctl", "show"], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            return set()
+        return set(re.findall(r"Monitor\s+([^\s(]+)", proc.stdout))
+
+    def enable(
+        self,
+        preset: DevicePreset,
+        connector: str = "auto",
+        primary_connector: str | None = None,
+        dry_run: bool = False,
+        non_interactive: bool = False,
+        hdr: bool | None = None,
+        exclude_connectors: set[str] | None = None,
+        slot_name: str = "default",
+    ) -> VirtualDisplayResult:
+        mode = preset.primary_mode
+        display_cmd = (
+            f"dbus org.gnome.Mutter.ScreenCast.RecordVirtual "
+            f"({mode.width}x{mode.height}@{mode.refresh_hz}, rootless)"
+        )
+        if dry_run:
+            return VirtualDisplayResult(
+                backend=self.name,
+                connector_name="Meta-0",
+                commands=[display_cmd],
+                extra={"native_virtual": True},
+            )
+
+        info = check_native_wayland_virtual_support("gnome")
+        if not info.supported:
+            raise VirtualDisplayError(
+                f"GNOME native virtual monitor unavailable ({info.detail}). "
+                "Fall back to `drm-edid` or `vkms`."
+            )
+
+        before = self._list_gdctl_monitors()
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _GNOME_VIRTUAL_HOLDER_SCRIPT,
+                str(mode.width),
+                str(mode.height),
+                str(mode.refresh_hz),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        added: list[str] = []
+
+        def _detect_new() -> bool:
+            nonlocal added
+            if proc.poll() is not None:
+                return True
+            after = self._list_gdctl_monitors()
+            added = sorted(after - before)
+            return bool(added)
+
+        _poll_until(_detect_new, timeout=3.0, interval=0.15)
+        if proc.poll() is not None:
+            err = (proc.stderr.read() if proc.stderr else "").strip()
+            raise VirtualDisplayError(
+                f"GNOME ScreenCast RecordVirtual failed to start: {err or 'process exited'}"
+            )
+
+        out_name = added[-1] if added else "Meta-0"
+        return VirtualDisplayResult(
+            backend=self.name,
+            connector_name=out_name,
+            commands=[display_cmd],
+            extra={"native_pid": proc.pid, "native_virtual": True},
+        )
+
+    def disable(
+        self,
+        connector_name: str,
+        dry_run: bool = False,
+        non_interactive: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> list[str]:
+        pid = (extra or {}).get("native_pid")
+        cmd_desc = f"terminate gnome-native virtual monitor ({connector_name}, pid={pid})"
+        if not dry_run and isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        return [cmd_desc]
+
+
+class KdeNativeVirtualBackend(VirtualDisplayBackend):
+    """Rootless KDE Plasma 6 virtual output via KWin / ScreenCast portal."""
+
+    name = "kde-native"
+
+    def _list_kscreen_outputs(self) -> set[str]:
+        if not shutil.which("kscreen-doctor"):
+            return set()
+        proc = subprocess.run(["kscreen-doctor", "-o"], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            return set()
+        cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", proc.stdout)
+        return set(re.findall(r"Output:\s+\d+\s+([^\s]+)", cleaned))
+
+    def enable(
+        self,
+        preset: DevicePreset,
+        connector: str = "auto",
+        primary_connector: str | None = None,
+        dry_run: bool = False,
+        non_interactive: bool = False,
+        hdr: bool | None = None,
+        exclude_connectors: set[str] | None = None,
+        slot_name: str = "default",
+    ) -> VirtualDisplayResult:
+        mode = preset.primary_mode
+        out_label = f"MoonPad-{slot_name}" if slot_name != "default" else "MoonPad"
+        display_cmd = (
+            f"kwin-virtual-output create {out_label} "
+            f"{mode.width}x{mode.height}@{mode.refresh_hz} (rootless)"
+        )
+        if dry_run:
+            return VirtualDisplayResult(
+                backend=self.name,
+                connector_name=f"Virtual-{out_label}",
+                commands=[display_cmd],
+                extra={"native_virtual": True},
+            )
+
+        info = check_native_wayland_virtual_support("kde")
+        if not info.supported:
+            raise VirtualDisplayError(
+                f"KDE Plasma 6 native virtual output unavailable ({info.detail}). "
+                "Fall back to `drm-edid` or `vkms`."
+            )
+
+        before = self._list_kscreen_outputs()
+        qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+        if not qdbus:
+            raise VirtualDisplayError(
+                "KDE native virtual monitor requires `qdbus6`/`qdbus` or KWin ScreenCast portal; "
+                "use `drm-edid` or `vkms` as fallback."
+            )
+        proc = subprocess.run(
+            [qdbus, "org.kde.KWin", "/VirtualOutput", "create", out_label, str(mode.width), str(mode.height)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise VirtualDisplayError(
+                f"KWin VirtualOutput D-Bus call failed ({err or 'not supported by this KWin build'}). "
+                "Use `--virtual-backend drm-edid` or `--virtual-backend vkms`."
+            )
+
+        added: list[str] = []
+
+        def _detect_new() -> bool:
+            nonlocal added
+            after = self._list_kscreen_outputs()
+            added = sorted(after - before)
+            return bool(added)
+
+        _poll_until(_detect_new, timeout=2.5, interval=0.15)
+        out_name = added[-1] if added else f"Virtual-{out_label}"
+        return VirtualDisplayResult(
+            backend=self.name,
+            connector_name=out_name,
+            commands=[display_cmd],
+            extra={"kde_virtual_label": out_label, "native_virtual": True},
+        )
+
+    def disable(
+        self,
+        connector_name: str,
+        dry_run: bool = False,
+        non_interactive: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> list[str]:
+        label = (extra or {}).get("kde_virtual_label", connector_name)
+        cmd_desc = f"kwin-virtual-output remove {label}"
+        qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+        if not dry_run and qdbus:
+            subprocess.run(
+                [qdbus, "org.kde.KWin", "/VirtualOutput", "remove", str(label)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        return [cmd_desc]
 
 
 def select_virtual_backend(preference: str = "auto") -> VirtualDisplayBackend:
@@ -679,6 +966,21 @@ def select_virtual_backend(preference: str = "auto") -> VirtualDisplayBackend:
     if pref == "vkms":
         return VkmsVirtualBackend()
     if pref == "drm-edid":
+        return DrmEdidBackend()
+    if pref == "gnome-native":
+        return GnomeNativeVirtualBackend()
+    if pref == "kde-native":
+        return KdeNativeVirtualBackend()
+    if pref == "native":
+        de = detect_desktop_environment()
+        if de == "gnome":
+            return GnomeNativeVirtualBackend()
+        if de == "kde":
+            return KdeNativeVirtualBackend()
+        if de == "hyprland" and shutil.which("hyprctl"):
+            return HyprlandVirtualBackend()
+        if de == "sway" and shutil.which("swaymsg"):
+            return SwayVirtualBackend()
         return DrmEdidBackend()
 
     de = detect_desktop_environment()
