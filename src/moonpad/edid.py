@@ -191,12 +191,12 @@ def _encode_dtd(timing: CvtTiming, width_mm: int, height_mm: int) -> bytes:
 
 def _encode_range_limits(timings: list[CvtTiming]) -> bytes:
     """Encode an 18-byte Display Range Limits descriptor (tag 0xFD)."""
-    min_v = max(24, min(math.floor(t.actual_refresh_hz) for t in timings) - 2)
     max_v = min(240, max(math.ceil(t.actual_refresh_hz) for t in timings) + 2)
+    min_v = min(max_v, max(24, min(math.floor(t.actual_refresh_hz) for t in timings) - 2))
 
     h_rates_khz = [(t.pixel_clock_10khz * 10.0) / t.h_total for t in timings]
-    min_h = max(15, min(math.floor(r) for r in h_rates_khz) - 5)
     max_h = min(255, max(math.ceil(r) for r in h_rates_khz) + 10)
+    min_h = min(max_h, max(15, min(math.floor(r) for r in h_rates_khz) - 5))
 
     max_pclk_10mhz = min(255, math.ceil(max(t.pixel_clock_mhz for t in timings) / 10.0) + 1)
 

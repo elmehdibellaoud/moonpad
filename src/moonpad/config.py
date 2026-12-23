@@ -39,7 +39,6 @@ class MoonpadConfig:
     sunshine_conf: str = ""  # empty => ~/.config/sunshine/sunshine.conf
     sunshine_apps: str = ""  # empty => ~/.config/sunshine/apps.json
     sunshine_service: str = "app-dev.lizardbyte.app.Sunshine.service"
-    manage_tailscale: bool = False
 
     def resolved_sunshine_conf(self) -> Path:
         if self.sunshine_conf:
@@ -84,6 +83,7 @@ class RuntimeState:
     logical_virtual_output: str = ""  # DE output name e.g. HDMI-1 or HEADLESS-2
     primary_output: str = ""
     previous_sunshine_output: str = ""
+    layout_snapshot: dict[str, Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod

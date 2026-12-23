@@ -6,6 +6,7 @@ import argparse
 import base64
 import getpass
 import json
+import os
 import shutil
 import sys
 from dataclasses import asdict
@@ -46,7 +47,11 @@ from moonpad.virtual_display import (
 
 
 def _supports_color() -> bool:
-    return sys.stdout.isatty() and not bool(Path("/dev/null") == sys.stdout)
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM", "").lower() == "dumb":
+        return False
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
 
 
 def _badge(status: str, color: bool = True) -> str:
@@ -180,6 +185,17 @@ def _activate_virtual(
     vbackend = select_virtual_backend(cfg.virtual_backend)
     lbackend = select_layout_backend(cfg.layout_backend)
 
+    # Preserve pre-session state when re-applying (e.g. changing preset/position while active)
+    existing = RuntimeState.load()
+    conf_path = cfg.resolved_sunshine_conf()
+    prev_conf = read_sunshine_conf(conf_path)
+    if existing.active:
+        prev_output = existing.previous_sunshine_output or primary
+        layout_snapshot = existing.layout_snapshot
+    else:
+        prev_output = prev_conf.get("output_name", primary)
+        layout_snapshot = {} if dry_run else lbackend.capture_snapshot()
+
     print(
         f">>> Enabling {mode} virtual display: {preset.display_name} "
         f"({preset.primary_mode.label}) via {vbackend.name} + {lbackend.name}"
@@ -195,6 +211,8 @@ def _activate_virtual(
     if dry_run:
         for cmd in vres.commands:
             print(f"  [dry-run] {cmd}")
+    else:
+        lbackend.wait_for_output(vres.connector_name, timeout=3.0)
 
     if mode == "only":
         lres = lbackend.apply_only(
@@ -212,14 +230,11 @@ def _activate_virtual(
             preset.primary_mode,
             scale=scale,
             dry_run=dry_run,
+            snapshot=layout_snapshot,
         )
     if dry_run:
         for cmd in lres.commands:
             print(f"  [dry-run] {cmd}")
-
-    conf_path = cfg.resolved_sunshine_conf()
-    prev_conf = read_sunshine_conf(conf_path)
-    prev_output = prev_conf.get("output_name", primary)
 
     # Save runtime state so `off` / `hook stop` restores cleanly
     state = RuntimeState(
@@ -232,6 +247,7 @@ def _activate_virtual(
         logical_virtual_output=lres.virtual_output,
         primary_output=primary,
         previous_sunshine_output=prev_output,
+        layout_snapshot=layout_snapshot,
     )
     if not dry_run:
         state.save()
@@ -283,6 +299,7 @@ def _deactivate_virtual(
         primary,
         state.logical_virtual_output or virtual_conn or None,
         dry_run=dry_run,
+        snapshot=state.layout_snapshot or None,
     )
     if dry_run:
         for cmd in lcmds:
@@ -503,6 +520,14 @@ def _cmd_install_app(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
                 "    Tip: Run `moonpad setup --install-helper` so Sunshine can toggle the "
                 "virtual connector without prompting for a sudo password."
             )
+    elif vbackend.name == "hyprland":
+        hypr_out = "MOONPAD-1" if cfg.connector in ("", "auto") else cfg.connector
+        set_sunshine_keys(
+            cfg.resolved_sunshine_conf(),
+            {"output_name": hypr_out},
+            dry_run=args.dry_run,
+        )
+        print(f"    Set Sunshine output_name = {hypr_out}")
     return 0
 
 

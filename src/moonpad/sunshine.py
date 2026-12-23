@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,12 @@ from moonpad.hardware import GpuEncoderInfo
 DEFAULT_SUNSHINE_SERVICES = (
     "app-dev.lizardbyte.app.Sunshine.service",
     "sunshine.service",
+)
+
+GNOME_SHELL_UNITS = (
+    "org.gnome.Shell@wayland.service",
+    "org.gnome.Shell@ubuntu.service",
+    "org.gnome.Shell@x11.service",
 )
 
 
@@ -111,7 +118,14 @@ def restart_sunshine(service: str, enable: bool = False, dry_run: bool = False) 
         return rendered
 
     for cmd in cmds:
-        subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            print(
+                f"WARNING: Command failed ({proc.returncode}): {shlex.join(cmd)}"
+                + (f" — {err}" if err else ""),
+                file=sys.stderr,
+            )
     return rendered
 
 
@@ -133,25 +147,44 @@ def configure_vaapi_dropin(
     return dropin
 
 
-def configure_gnome_cursor_fix(dry_run: bool = False) -> list[Path]:
+def detect_gnome_shell_units() -> list[str]:
+    """Detect installed GNOME Shell systemd user units across distros."""
+    if not shutil.which("systemctl"):
+        return ["org.gnome.Shell@wayland.service"]
+    found: list[str] = []
+    for unit in GNOME_SHELL_UNITS:
+        proc = subprocess.run(
+            ["systemctl", "--user", "list-unit-files", unit],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if unit in proc.stdout:
+            found.append(unit)
+    return found or ["org.gnome.Shell@wayland.service"]
+
+
+def configure_gnome_cursor_fix(
+    dry_run: bool = False,
+    shell_units: list[str] | None = None,
+) -> list[Path]:
     """Write MUTTER_DEBUG_DISABLE_HW_CURSORS=1 so KMS capture shows the cursor on GNOME."""
     env_file = xdg_config_home() / "environment.d" / "90-mutter-cursor.conf"
-    shell_dropin = (
-        xdg_config_home()
-        / "systemd"
-        / "user"
-        / "org.gnome.Shell@ubuntu.service.d"
-        / "software-cursor.conf"
-    )
+    units = shell_units if shell_units is not None else detect_gnome_shell_units()
+    dropins = [
+        xdg_config_home() / "systemd" / "user" / f"{unit}.d" / "software-cursor.conf"
+        for unit in units
+    ]
     if not dry_run:
         env_file.parent.mkdir(parents=True, exist_ok=True)
         env_file.write_text("MUTTER_DEBUG_DISABLE_HW_CURSORS=1\n", encoding="utf-8")
-        shell_dropin.parent.mkdir(parents=True, exist_ok=True)
-        shell_dropin.write_text(
-            "[Service]\nEnvironment=MUTTER_DEBUG_DISABLE_HW_CURSORS=1\n",
-            encoding="utf-8",
-        )
-    return [env_file, shell_dropin]
+        for dropin in dropins:
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            dropin.write_text(
+                "[Service]\nEnvironment=MUTTER_DEBUG_DISABLE_HW_CURSORS=1\n",
+                encoding="utf-8",
+            )
+    return [env_file, *dropins]
 
 
 def check_sunshine_kms_caps() -> tuple[str | None, bool]:

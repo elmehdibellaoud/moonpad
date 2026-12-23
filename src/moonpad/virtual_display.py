@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ from moonpad.presets import DevicePreset
 
 HELPER_BIN_PATH = Path("/usr/local/sbin/moonpad-drm-helper")
 SUDOERS_PATH = Path("/etc/sudoers.d/moonpad-drm-helper")
+_USERNAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$")
 
 # Small self-contained atomic-write script executed under root/helper
 _ATOMIC_DRM_SCRIPT = """
@@ -94,16 +96,30 @@ def _run(cmd: list[str], dry_run: bool = False) -> subprocess.CompletedProcess[s
     return proc
 
 
+def _poll_until(predicate, timeout: float = 2.0, interval: float = 0.1) -> bool:
+    """Poll `predicate()` until truthy or `timeout` seconds elapse."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
 def _atomic_drm_helper_source() -> str:
     """Return a hardened standalone helper script suitable for /usr/local/sbin/moonpad-drm-helper."""
     return (
         "#!/usr/bin/env python3\n"
         '"""Privileged helper for MoonPad DRM EDID override & connector toggle."""\n'
         "import base64, os, re, sys\n\n"
-        'CONN_RE = re.compile(r"^[A-Za-z0-9-]+$")\n\n'
+        'CONN_RE = re.compile(r"^[A-Za-z0-9-]+$")\n'
+        'INTERNAL_PREFIXES = ("eDP-", "LVDS-", "DSI-")\n\n'
         "def find_connector(name: str):\n"
         "    if not CONN_RE.match(name):\n"
         '        raise SystemExit(f"Invalid connector name: {name}")\n'
+        "    if name.startswith(INTERNAL_PREFIXES):\n"
+        '        raise SystemExit(f"Refusing to override internal panel connector: {name}")\n'
         '    for entry in sorted(os.listdir("/sys/class/drm")):\n'
         '        m = re.match(r"^card(\\d+)-(.+)$", entry)\n'
         "        if m and m.group(2) == name:\n"
@@ -120,6 +136,12 @@ def _atomic_drm_helper_source() -> str:
         "    except OSError:\n"
         "        if not ignore_err:\n"
         "            raise\n\n"
+        "def validate_edid(raw: bytes) -> bool:\n"
+        "    if len(raw) not in (128, 256):\n"
+        "        return False\n"
+        "    if raw[:8] != b'\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\x00':\n"
+        "        return False\n"
+        "    return all(sum(raw[i:i+128]) % 256 == 0 for i in range(0, len(raw), 128))\n\n"
         "def main():\n"
         "    if len(sys.argv) < 3:\n"
         '        raise SystemExit("Usage: moonpad-drm-helper <enable|disable> <connector> [edid_b64]")\n'
@@ -129,7 +151,7 @@ def _atomic_drm_helper_source() -> str:
         "        if len(sys.argv) != 4:\n"
         '            raise SystemExit("enable requires base64 EDID")\n'
         "        raw = base64.b64decode(sys.argv[3])\n"
-        "        if len(raw) not in (128, 256) or raw[:8] != b'\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\x00':\n"
+        "        if not validate_edid(raw):\n"
         '            raise SystemExit("Invalid EDID payload")\n'
         '        write_atomic(status_path, b"off\\n", ignore_err=True)\n'
         '        write_atomic(status_path, b"detect\\n", ignore_err=True)\n'
@@ -147,32 +169,52 @@ def _atomic_drm_helper_source() -> str:
 
 def sudoers_rule_for_user(username: str) -> str:
     """Return a tight sudoers rule allowing passwordless calls to moonpad-drm-helper only."""
+    if not username or not _USERNAME_RE.match(username):
+        raise ValueError(f"Invalid username for sudoers rule: {username!r}")
     return f"{username} ALL=(root) NOPASSWD: {HELPER_BIN_PATH}\n"
 
 
 def install_drm_helper(username: str, dry_run: bool = False) -> list[str]:
-    """Install /usr/local/sbin/moonpad-drm-helper and its NOPASSWD sudoers rule."""
+    """Install /usr/local/sbin/moonpad-drm-helper and its validated NOPASSWD sudoers rule."""
     cmds: list[str] = []
     helper_src = _atomic_drm_helper_source()
     sudoers_src = sudoers_rule_for_user(username)
 
     if dry_run:
         cmds.append(f"sudo install -m 0755 <helper> {HELPER_BIN_PATH}")
-        cmds.append(f"sudo install -m 0440 <sudoers> {SUDOERS_PATH}")
+        cmds.append(f"sudo visudo -cf <tmp> && sudo install -m 0440 <sudoers> {SUDOERS_PATH}")
         return cmds
 
     install_py = (
-        "import os, sys; "
-        "p, mode = sys.argv[1], int(sys.argv[2], 8); "
+        "import os, shutil, subprocess, sys, tempfile; "
+        "target, mode_str, validate = sys.argv[1], sys.argv[2], sys.argv[3] == 'visudo'; "
+        "mode = int(mode_str, 8); "
         "data = sys.stdin.read(); "
-        "open(p, 'w', encoding='utf-8').write(data); "
-        "os.chmod(p, mode)"
+        "parent = os.path.dirname(target); "
+        "os.makedirs(parent, exist_ok=True); "
+        "fd, tmp = tempfile.mkstemp(prefix='.moonpad-', dir=parent); "
+        "try:\n"
+        "    with os.fdopen(fd, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write(data)\n"
+        "    os.chmod(tmp, mode)\n"
+        "    if validate:\n"
+        "        visudo = shutil.which('visudo')\n"
+        "        if visudo:\n"
+        "            res = subprocess.run([visudo, '-cf', tmp], capture_output=True, text=True)\n"
+        "            if res.returncode != 0:\n"
+        "                sys.stderr.write(res.stderr or res.stdout)\n"
+        "                sys.exit(res.returncode)\n"
+        "    os.replace(tmp, target)\n"
+        "except BaseException:\n"
+        "    if os.path.exists(tmp):\n"
+        "        os.unlink(tmp)\n"
+        "    raise\n"
     )
-    for target, mode, content in (
-        (str(HELPER_BIN_PATH), "0755", helper_src),
-        (str(SUDOERS_PATH), "0440", sudoers_src),
+    for target, mode, validate_flag, content in (
+        (str(HELPER_BIN_PATH), "0755", "none", helper_src),
+        (str(SUDOERS_PATH), "0440", "visudo", sudoers_src),
     ):
-        cmd = ["sudo", "python3", "-c", install_py, target, mode]
+        cmd = ["sudo", "python3", "-c", install_py, target, mode, validate_flag]
         cmds.append(shlex.join(cmd))
         proc = subprocess.run(cmd, input=content, text=True, capture_output=True, check=False)
         if proc.returncode != 0:
@@ -189,10 +231,16 @@ class VirtualDisplayBackend:
         connector: str = "auto",
         primary_connector: str | None = None,
         dry_run: bool = False,
+        non_interactive: bool = False,
     ) -> VirtualDisplayResult:
         raise NotImplementedError
 
-    def disable(self, connector_name: str, dry_run: bool = False) -> list[str]:
+    def disable(
+        self,
+        connector_name: str,
+        dry_run: bool = False,
+        non_interactive: bool = False,
+    ) -> list[str]:
         raise NotImplementedError
 
 
@@ -253,6 +301,15 @@ class DrmEdidBackend(VirtualDisplayBackend):
             cmd.append(edid_b64)
         return cmd
 
+    def _wait_connector_connected(self, status_path: Path, timeout: float = 2.0) -> bool:
+        def _is_connected() -> bool:
+            try:
+                return status_path.read_text(encoding="utf-8").strip() == "connected"
+            except OSError:
+                return False
+
+        return _poll_until(_is_connected, timeout=timeout, interval=0.1)
+
     def enable(
         self,
         preset: DevicePreset,
@@ -268,7 +325,7 @@ class DrmEdidBackend(VirtualDisplayBackend):
         cmd = self._build_drm_cmd("enable", conn, edid_b64, non_interactive=non_interactive)
         _run(cmd, dry_run=dry_run)
         if not dry_run:
-            time.sleep(1.5)
+            self._wait_connector_connected(conn.status_path, timeout=2.0)
         if HELPER_BIN_PATH.exists():
             display_cmd = f"sudo {HELPER_BIN_PATH} enable {conn.name} <{len(edid_bytes)}B EDID>"
         else:
@@ -306,6 +363,21 @@ class HyprlandVirtualBackend(VirtualDisplayBackend):
 
     name = "hyprland"
 
+    def _list_monitors(self) -> set[str]:
+        proc = subprocess.run(
+            ["hyprctl", "monitors", "all", "-j"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return set()
+        try:
+            monitors = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return set()
+        return {str(m["name"]) for m in monitors if isinstance(m, dict) and m.get("name")}
+
     def enable(
         self,
         preset: DevicePreset,
@@ -325,7 +397,7 @@ class HyprlandVirtualBackend(VirtualDisplayBackend):
         ]
         _run(create_cmd, dry_run=dry_run)
         if not dry_run:
-            time.sleep(0.5)
+            _poll_until(lambda: output_name in self._list_monitors(), timeout=2.0, interval=0.1)
         _run(mon_cmd, dry_run=dry_run)
         return VirtualDisplayResult(
             backend=self.name,
@@ -378,10 +450,20 @@ class SwayVirtualBackend(VirtualDisplayBackend):
         if dry_run:
             output_name = "HEADLESS-1"
         else:
-            time.sleep(0.4)
-            after = self._list_headless_outputs()
-            added = sorted(after - before)
-            output_name = added[-1] if added else (sorted(after)[-1] if after else "HEADLESS-1")
+            added: list[str] = []
+
+            def _found_new() -> bool:
+                nonlocal added
+                after = self._list_headless_outputs()
+                added = sorted(after - before)
+                return bool(added)
+
+            _poll_until(_found_new, timeout=2.0, interval=0.1)
+            if added:
+                output_name = added[-1]
+            else:
+                after = self._list_headless_outputs()
+                output_name = sorted(after)[-1] if after else "HEADLESS-1"
 
         mode = preset.primary_mode
         mode_cmd = [
