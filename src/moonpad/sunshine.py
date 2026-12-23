@@ -205,9 +205,17 @@ def build_moonpad_app_entries(
     preset: str,
     position: str,
     scale: float,
+    *,
+    rotate: str = "normal",
+    hdr: bool = False,
+    audio: str = "auto",
 ) -> list[dict[str, Any]]:
     """Construct Sunshine apps.json entries with Sidecar-style prep-cmd hooks."""
     scale_arg = f" --scale {scale:g}" if abs(scale - 1.0) > 1e-3 else ""
+    rot_arg = f" --rotate {shlex.quote(rotate)}" if rotate and rotate != "normal" else ""
+    hdr_arg = " --hdr" if hdr else ""
+    audio_arg = f" --audio {shlex.quote(audio)}" if audio and audio != "auto" else ""
+    common = f"{scale_arg}{rot_arg}{hdr_arg}{audio_arg}"
     return [
         {
             "name": "MoonPad Extended",
@@ -216,7 +224,7 @@ def build_moonpad_app_entries(
                 {
                     "do": (
                         f"{moonpad_bin} hook start --mode extend "
-                        f"--preset {shlex.quote(preset)} --position {shlex.quote(position)}{scale_arg}"
+                        f"--preset {shlex.quote(preset)} --position {shlex.quote(position)}{common}"
                     ),
                     "undo": f"{moonpad_bin} hook stop",
                 }
@@ -229,7 +237,7 @@ def build_moonpad_app_entries(
                 {
                     "do": (
                         f"{moonpad_bin} hook start --mode only "
-                        f"--preset {shlex.quote(preset)}{scale_arg}"
+                        f"--preset {shlex.quote(preset)}{common}"
                     ),
                     "undo": f"{moonpad_bin} hook stop",
                 }
@@ -245,6 +253,9 @@ def upsert_moonpad_apps(
     preset: str = "ipad-pro-13",
     position: str = "right",
     scale: float = 1.0,
+    rotate: str = "normal",
+    hdr: bool = False,
+    audio: str = "auto",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Insert or update MoonPad Sidecar app entries in Sunshine's apps.json."""
@@ -268,7 +279,15 @@ def upsert_moonpad_apps(
         apps = []
         data["apps"] = apps
 
-    new_entries = build_moonpad_app_entries(moonpad_bin, preset, position, scale)
+    new_entries = build_moonpad_app_entries(
+        moonpad_bin,
+        preset,
+        position,
+        scale,
+        rotate=rotate,
+        hdr=hdr,
+        audio=audio,
+    )
     new_names = {entry["name"] for entry in new_entries}
 
     # Preserve non-MoonPad apps in order, then append updated MoonPad entries

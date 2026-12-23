@@ -7,6 +7,7 @@ import base64
 import getpass
 import json
 import os
+import shlex
 import shutil
 import sys
 from dataclasses import asdict
@@ -14,6 +15,15 @@ from pathlib import Path
 from typing import Sequence
 
 from moonpad import __version__
+from moonpad.audio_input import (
+    VALID_AUDIO_MODES,
+    AudioError,
+    apply_audio_routing,
+    detect_audio_backend,
+    list_audio_sinks,
+    restore_audio_routing,
+    set_default_sink,
+)
 from moonpad.config import MoonpadConfig, RuntimeState
 from moonpad.doctor import run_doctor
 from moonpad.edid import edid_to_base64, parse_edid
@@ -24,8 +34,20 @@ from moonpad.hardware import (
     pick_primary_connector,
     pick_virtual_connector,
 )
-from moonpad.layout import VALID_POSITIONS, LayoutError, select_layout_backend
-from moonpad.presets import list_presets, resolve_preset
+from moonpad.layout import (
+    VALID_POSITIONS,
+    VALID_ROTATIONS,
+    LayoutError,
+    select_layout_backend,
+)
+from moonpad.presets import list_presets, resolve_client_preset, resolve_preset
+from moonpad.safeguard import (
+    check_stale_session,
+    confirm_or_rollback,
+    install_sleep_recovery,
+    remove_sleep_recovery,
+    sleep_recovery_installed,
+)
 from moonpad.sunshine import (
     check_sunshine_kms_caps,
     configure_gnome_cursor_fix,
@@ -38,6 +60,16 @@ from moonpad.sunshine import (
     sunshine_service_active,
     tailscale_ipv4,
     upsert_moonpad_apps,
+)
+from moonpad.tray import run_tray
+from moonpad.tui import TuiActions, TuiController, run_tui
+from moonpad.usb import (
+    UsbError,
+    build_iproxy_commands,
+    discover_usb_interfaces,
+    inspect_usb_status,
+    start_android_adb_reverse,
+    stop_android_adb_reverse,
 )
 from moonpad.virtual_display import (
     VirtualDisplayError,
@@ -68,15 +100,17 @@ def _badge(status: str, color: bool = True) -> str:
 
 def _cmd_presets(_args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
     print("Available tablet & iPad display presets:\n")
-    print(f"  {'PRESET ID':<18} {'PRIMARY MODE':<16} {'ASPECT':<9} DESCRIPTION")
-    print(f"  {'-' * 18} {'-' * 16} {'-' * 9} {'-' * 45}")
+    print(f"  {'PRESET ID':<24} {'PRIMARY MODE':<16} {'ASPECT':<9} DESCRIPTION")
+    print(f"  {'-' * 24} {'-' * 16} {'-' * 9} {'-' * 45}")
     for p in list_presets():
-        print(f"  {p.id:<18} {p.primary_mode.label:<16} {p.aspect_label:<9} {p.display_name}")
+        hdr_tag = " [HDR]" if p.hdr_default else ""
+        print(f"  {p.id:<24} {p.primary_mode.label:<16} {p.aspect_label:<9} {p.display_name}{hdr_tag}")
         extra = ", ".join(m.label for m in p.modes[1:])
         if extra:
-            print(f"  {'':<18} {'':<16} {'':<9} Additional modes: {extra}")
-    print("\nCustom resolutions are also accepted anywhere a preset is expected:")
-    print("  Example: --preset 2048x1536@60  or  --preset 2560x1600@120")
+            print(f"  {'':<24} {'':<16} {'':<9} Additional modes: {extra}")
+    print("\nDynamic & custom presets are also accepted anywhere a preset is expected:")
+    print("  --preset auto           Auto-match SUNSHINE_CLIENT_WIDTH/HEIGHT/FPS/HDR")
+    print("  --preset 2048x1536@60   Custom resolution & refresh rate (supports 4K@120 via DisplayID)")
     return 0
 
 
@@ -98,7 +132,8 @@ def _cmd_edid(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
         return 2
 
     preset = resolve_preset(args.spec)
-    raw = preset.build_edid()
+    hdr = True if args.hdr else None
+    raw = preset.build_edid(hdr=hdr)
 
     if args.output:
         out_path = Path(args.output)
@@ -124,6 +159,7 @@ def _print_parsed_edid(parsed, byte_len: int) -> None:
     print(f"  Checksums OK: {parsed.checksums_ok}")
     print(f"  Manufacturer: {parsed.manufacturer} (EDID {parsed.edid_version})")
     print(f"  Monitor Name: {parsed.monitor_name or '(none)'}")
+    print(f"  Color Depth:  {parsed.color_depth_bits}-bit | HDR10: {'yes' if parsed.hdr_capable else 'no'}")
     print(f"  Physical:     {parsed.width_cm} cm x {parsed.height_cm} cm")
     print("  Modes:")
     for idx, m in enumerate(parsed.modes):
@@ -168,6 +204,25 @@ def _resolve_primary_name(cfg: MoonpadConfig) -> str:
     return prim.name if prim else "eDP-1"
 
 
+def _resolve_preset_and_hdr(
+    spec: str,
+    cfg: MoonpadConfig,
+    explicit_hdr: bool | None,
+):
+    if spec.strip().lower() == "auto":
+        fallback = cfg.preset if cfg.preset.lower() != "auto" else "ipad-pro-13"
+        preset, client_hdr = resolve_client_preset(fallback=fallback)
+        hdr = explicit_hdr if explicit_hdr is not None else (client_hdr or cfg.hdr)
+        return preset, hdr
+
+    preset = resolve_preset(spec)
+    if explicit_hdr is not None:
+        hdr = explicit_hdr
+    else:
+        hdr = cfg.hdr or preset.hdr_default
+    return preset, hdr
+
+
 def _activate_virtual(
     cfg: MoonpadConfig,
     *,
@@ -179,8 +234,11 @@ def _activate_virtual(
     restart_service: bool,
     non_interactive: bool,
     dry_run: bool,
+    rotate: str = "normal",
+    hdr: bool | None = None,
+    audio: str = "auto",
 ) -> int:
-    preset = resolve_preset(preset_spec)
+    preset, use_hdr = _resolve_preset_and_hdr(preset_spec, cfg, hdr)
     primary = _resolve_primary_name(cfg)
     vbackend = select_virtual_backend(cfg.virtual_backend)
     lbackend = select_layout_backend(cfg.layout_backend)
@@ -191,14 +249,23 @@ def _activate_virtual(
     prev_conf = read_sunshine_conf(conf_path)
     if existing.active:
         prev_output = existing.previous_sunshine_output or primary
+        prev_audio = existing.previous_audio_sink
         layout_snapshot = existing.layout_snapshot
     else:
         prev_output = prev_conf.get("output_name", primary)
+        prev_audio = ""
         layout_snapshot = {} if dry_run else lbackend.capture_snapshot()
+
+    extras = []
+    if rotate != "normal":
+        extras.append(f"rotate={rotate}")
+    if use_hdr:
+        extras.append("HDR10")
+    extra_str = f" [{', '.join(extras)}]" if extras else ""
 
     print(
         f">>> Enabling {mode} virtual display: {preset.display_name} "
-        f"({preset.primary_mode.label}) via {vbackend.name} + {lbackend.name}"
+        f"({preset.primary_mode.label}){extra_str} via {vbackend.name} + {lbackend.name}"
     )
 
     vres = vbackend.enable(
@@ -207,6 +274,7 @@ def _activate_virtual(
         primary_connector=primary,
         dry_run=dry_run,
         non_interactive=non_interactive,
+        hdr=use_hdr,
     )
     if dry_run:
         for cmd in vres.commands:
@@ -220,6 +288,7 @@ def _activate_virtual(
             vres.connector_name,
             preset.primary_mode,
             scale=scale,
+            rotate=rotate,
             dry_run=dry_run,
         )
     else:
@@ -229,11 +298,20 @@ def _activate_virtual(
             position,
             preset.primary_mode,
             scale=scale,
+            rotate=rotate,
             dry_run=dry_run,
             snapshot=layout_snapshot,
         )
     if dry_run:
         for cmd in lres.commands:
+            print(f"  [dry-run] {cmd}")
+
+    # Optional PipeWire / PulseAudio sink routing
+    audio_prev, audio_cmds = apply_audio_routing(audio, dry_run=dry_run)
+    if not prev_audio and audio_prev and audio_cmds:
+        prev_audio = audio_prev
+    if dry_run:
+        for cmd in audio_cmds:
             print(f"  [dry-run] {cmd}")
 
     # Save runtime state so `off` / `hook stop` restores cleanly
@@ -247,6 +325,7 @@ def _activate_virtual(
         logical_virtual_output=lres.virtual_output,
         primary_output=primary,
         previous_sunshine_output=prev_output,
+        previous_audio_sink=prev_audio,
         layout_snapshot=layout_snapshot,
     )
     if not dry_run:
@@ -288,7 +367,7 @@ def _deactivate_virtual(
     lbackend = select_layout_backend(state.layout_backend or cfg.layout_backend)
 
     virtual_conn = state.virtual_connector
-    if not virtual_conn and vbackend.name == "drm-edid":
+    if not virtual_conn and vbackend.name in ("drm-edid", "vkms"):
         connectors = discover_drm_connectors()
         guess = pick_virtual_connector(connectors, cfg.connector, primary_name=primary)
         virtual_conn = guess.name if guess else ""
@@ -313,6 +392,12 @@ def _deactivate_virtual(
         )
         if dry_run:
             for cmd in vcmds:
+                print(f"  [dry-run] {cmd}")
+
+    if state.previous_audio_sink:
+        acmds = restore_audio_routing(state.previous_audio_sink, dry_run=dry_run)
+        if dry_run:
+            for cmd in acmds:
                 print(f"  [dry-run] {cmd}")
 
     revert_output = state.previous_sunshine_output or primary
@@ -351,6 +436,9 @@ def _cmd_on(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         preset_spec=args.preset or cfg.preset,
         position=args.position or cfg.position,
         scale=args.scale if args.scale is not None else cfg.scale,
+        rotate=args.rotate or cfg.rotate,
+        hdr=args.hdr,
+        audio=args.audio or cfg.audio,
         connector=args.connector or cfg.connector,
         restart_service=not args.no_restart,
         non_interactive=False,
@@ -359,17 +447,39 @@ def _cmd_on(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
 
 
 def _cmd_only(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
-    return _activate_virtual(
+    rc = _activate_virtual(
         cfg,
         mode="only",
         preset_spec=args.preset or cfg.preset,
         position=cfg.position,
         scale=args.scale if args.scale is not None else cfg.scale,
+        rotate=args.rotate or cfg.rotate,
+        hdr=args.hdr,
+        audio=args.audio or cfg.audio,
         connector=args.connector or cfg.connector,
         restart_service=not args.no_restart,
         non_interactive=False,
         dry_run=args.dry_run,
     )
+    if rc != 0 or args.dry_run or args.no_confirm:
+        return rc
+
+    timeout = (
+        args.confirm_timeout
+        if args.confirm_timeout is not None
+        else cfg.confirm_timeout
+    )
+    if timeout > 0 and sys.stdin.isatty():
+        confirm_or_rollback(
+            timeout,
+            lambda: _deactivate_virtual(
+                cfg,
+                restart_service=not args.no_restart,
+                non_interactive=False,
+                dry_run=False,
+            ),
+        )
+    return rc
 
 
 def _cmd_off(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
@@ -403,21 +513,36 @@ def _cmd_mirror(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
 
 
 def _cmd_setup(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
-    preset = resolve_preset(args.preset or cfg.preset)
-    cfg.preset = preset.id
+    spec = args.preset or cfg.preset
+    if spec.strip().lower() == "auto":
+        cfg.preset = "auto"
+    else:
+        preset = resolve_preset(spec)
+        cfg.preset = preset.id
+
     if args.position:
         cfg.position = args.position
+    if args.rotate:
+        cfg.rotate = args.rotate
     if args.scale is not None:
         cfg.scale = args.scale
+    if args.hdr is not None:
+        cfg.hdr = args.hdr
+    if args.audio:
+        cfg.audio = args.audio
     if args.connector:
         cfg.connector = args.connector
+    if args.virtual_backend:
+        cfg.virtual_backend = args.virtual_backend
+    if args.layout_backend:
+        cfg.layout_backend = args.layout_backend
 
     de = detect_desktop_environment()
     gpu = detect_gpu_encoder()
     svc = detect_sunshine_service(cfg.sunshine_service)
     cfg.sunshine_service = svc
 
-    print(f">>> Configuring MoonPad (DE={de}, GPU={gpu.vendor}/{gpu.encoder}, preset={preset.id})")
+    print(f">>> Configuring MoonPad (DE={de}, GPU={gpu.vendor}/{gpu.encoder}, preset={cfg.preset})")
 
     updates: dict[str, str] = {
         "capture": "kms",
@@ -444,6 +569,12 @@ def _cmd_setup(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         for cmd in hcmds:
             print(f"  - helper: {cmd}")
 
+    if args.install_recovery:
+        moonpad_bin = shutil.which("moonpad") or "moonpad"
+        rcmds = install_sleep_recovery(moonpad_bin, dry_run=args.dry_run)
+        for cmd in rcmds:
+            print(f"  - recovery: {cmd}")
+
     if args.install_app:
         moonpad_bin = shutil.which("moonpad") or "moonpad"
         upsert_moonpad_apps(
@@ -452,6 +583,9 @@ def _cmd_setup(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
             preset=cfg.preset,
             position=cfg.position,
             scale=cfg.scale,
+            rotate=cfg.rotate,
+            hdr=cfg.hdr,
+            audio=cfg.audio,
             dry_run=args.dry_run,
         )
         print(f"  - Installed Sidecar apps in {cfg.resolved_sunshine_apps()}")
@@ -483,25 +617,42 @@ def _cmd_install_app(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
             print(f">>> No MoonPad entries found in {apps_path}")
         return 0
 
-    preset = resolve_preset(args.preset or cfg.preset)
+    spec = args.preset or cfg.preset
+    if spec.strip().lower() == "auto":
+        preset_id = "auto"
+        preset_desc = "Auto-match Moonlight client (SUNSHINE_CLIENT_*)"
+    else:
+        preset = resolve_preset(spec)
+        preset_id = preset.id
+        preset_desc = f"{preset.display_name} ({preset.primary_mode.label})"
+
     position = args.position or cfg.position
+    rotate = args.rotate or cfg.rotate
     scale = args.scale if args.scale is not None else cfg.scale
+    hdr = cfg.hdr if args.hdr is None else args.hdr
+    audio = args.audio or cfg.audio
     moonpad_bin = shutil.which("moonpad") or str(Path.home() / ".local" / "bin" / "moonpad")
 
     upsert_moonpad_apps(
         apps_path,
         moonpad_bin=moonpad_bin,
-        preset=preset.id,
+        preset=preset_id,
         position=position,
         scale=scale,
+        rotate=rotate,
+        hdr=hdr,
+        audio=audio,
         dry_run=args.dry_run,
     )
     print(f">>> Installed 'MoonPad Extended' and 'MoonPad Tablet Only' in {apps_path}")
-    print(f"    Preset: {preset.display_name} ({preset.primary_mode.label}), position: {position}")
+    print(
+        f"    Preset: {preset_desc}, position: {position}, rotate: {rotate}, "
+        f"hdr: {'on' if hdr else 'off'}, audio: {audio}"
+    )
 
     # Also point Sunshine output_name to the virtual connector so Moonlight captures it directly
     vbackend = select_virtual_backend(cfg.virtual_backend)
-    if vbackend.name == "drm-edid":
+    if vbackend.name in ("drm-edid", "vkms"):
         connectors = discover_drm_connectors()
         prim = pick_primary_connector(connectors, cfg.primary_display)
         virt = pick_virtual_connector(
@@ -539,6 +690,9 @@ def _cmd_hook(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
             preset_spec=args.preset or cfg.preset,
             position=args.position or cfg.position,
             scale=args.scale if args.scale is not None else cfg.scale,
+            rotate=args.rotate or cfg.rotate,
+            hdr=True if args.hdr else None,
+            audio=args.audio or cfg.audio,
             connector=args.connector or cfg.connector,
             restart_service=False,  # Never restart Sunshine from inside Sunshine prep-cmd!
             non_interactive=True,
@@ -561,6 +715,8 @@ def _cmd_status(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     conf = read_sunshine_conf(cfg.resolved_sunshine_conf())
     connectors = discover_drm_connectors()
     ts_ip = tailscale_ipv4()
+    usb_ifaces = discover_usb_interfaces()
+    stale = check_stale_session(state, connectors)
 
     print(f"MoonPad v{__version__} Status\n")
     if state.active:
@@ -568,16 +724,25 @@ def _cmd_status(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
             f"  Session:    ACTIVE ({state.mode}, preset={state.preset}, "
             f"virtual={state.virtual_connector} [{state.virtual_backend}])"
         )
+        if stale.stale:
+            print(f"  WARNING:    Stale session detected — {stale.reason} Run `moonpad off`.")
     else:
         print("  Session:    inactive")
 
-    print(f"  Defaults:   preset={cfg.preset}, position={cfg.position}, scale={cfg.scale:g}")
+    print(
+        f"  Defaults:   preset={cfg.preset}, position={cfg.position}, rotate={cfg.rotate}, "
+        f"scale={cfg.scale:g}, hdr={'on' if cfg.hdr else 'off'}, audio={cfg.audio}"
+    )
     print(
         f"  Sunshine:   {svc} ({'active' if active else 'inactive'}) | "
         f"capture={conf.get('capture', 'default')} | "
         f"encoder={conf.get('encoder', 'default')} | "
         f"output={conf.get('output_name', 'default')}"
     )
+    print(f"  Safeguard:  {'installed' if sleep_recovery_installed() else 'not installed'}")
+    if usb_ifaces:
+        usb_str = ", ".join(f"{i.name}={i.ipv4 or 'no-ip'} ({i.kind})" for i in usb_ifaces)
+        print(f"  USB Wired:  {usb_str}")
     if ts_ip:
         print(f"  Tailscale:  {ts_ip} (Web UI: https://{ts_ip}:47990)")
 
@@ -593,17 +758,228 @@ def _cmd_status(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     return 0
 
 
+def _cmd_usb(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
+    action = args.usb_action or "status"
+    if action == "status":
+        st = inspect_usb_status()
+        print("MoonPad Wired USB-C Status\n")
+        if st.interfaces:
+            print("  USB Network Interfaces (recommended — carries full TCP+UDP Moonlight streams):")
+            for iface in st.interfaces:
+                ip_txt = iface.ipv4 or "(no IPv4 yet)"
+                print(f"    - {iface.name:<14} {ip_txt:<16} [{iface.kind} / {iface.driver}]")
+                if iface.ipv4:
+                    print(f"      -> In Moonlight, add PC manually using IP: {iface.ipv4}")
+        else:
+            print("  USB Network Interfaces: none detected")
+            print("    - iPad/iOS: Enable USB Personal Hotspot or use a USB-C Ethernet adapter")
+            print("    - Android:  Enable Settings -> USB Tethering (RNDIS/NCM)")
+
+        print(f"\n  ADB (Android):   {'available' if st.has_adb else 'not installed'}"
+              + (f" | devices: {', '.join(st.adb_devices)}" if st.adb_devices else " | no devices"))
+        print(f"  iOS Tools:       iproxy={'yes' if st.has_iproxy else 'no'}, "
+              f"idevice_id={'yes' if st.has_idevice_id else 'no'}"
+              + (f" | devices: {', '.join(st.ios_devices)}" if st.ios_devices else ""))
+        return 0
+
+    if action == "start":
+        if args.ios:
+            cmds = build_iproxy_commands(udid=args.serial)
+            print(">>> iPadOS USB TCP tunnel commands (note: USB Tethering / USB-C Ethernet is recommended for UDP video):")
+            for cmd in cmds:
+                print(f"  {'[dry-run] ' if args.dry_run else ''}{shlex.join(cmd)}")
+            if not args.dry_run and not shutil.which("iproxy"):
+                raise UsbError("`iproxy` not found. Install `libusbmuxd-tools` (`usbmuxd`).")
+            return 0
+
+        cmds = start_android_adb_reverse(serial=args.serial, dry_run=args.dry_run)
+        for cmd in cmds:
+            print(f"  {'[dry-run] ' if args.dry_run else ''}{cmd}")
+        print(">>> Android USB TCP port forwarding configured (connect Moonlight to 127.0.0.1 or use USB Tethering for UDP).")
+        return 0
+
+    if action == "stop":
+        cmds = stop_android_adb_reverse(serial=args.serial, dry_run=args.dry_run)
+        for cmd in cmds:
+            print(f"  {'[dry-run] ' if args.dry_run else ''}{cmd}")
+        print(">>> Cleared Android USB port forwards.")
+        return 0
+
+    return 2
+
+
+def _cmd_audio(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
+    action = args.audio_action or "list"
+    be = detect_audio_backend()
+    if action == "list":
+        print(f"Audio backend: {be}")
+        sinks = list_audio_sinks(backend=be)
+        if not sinks:
+            print("  No audio sinks detected.")
+            return 0
+        for s in sinks:
+            mark = "*" if s.is_default else " "
+            sun = " [sunshine]" if s.is_sunshine else ""
+            print(f"  {mark} {s.id:<6} {s.description}{sun}")
+        return 0
+
+    if action == "set":
+        cmds = set_default_sink(args.target, backend=be, dry_run=args.dry_run)
+        for cmd in cmds:
+            print(f"  {'[dry-run] ' if args.dry_run else ''}{cmd}")
+        return 0
+
+    if action == "route":
+        _prev, cmds = apply_audio_routing(args.mode, dry_run=args.dry_run, backend=be)
+        if not cmds:
+            print(f">>> Audio routing '{args.mode}': no sink change required.")
+        else:
+            for cmd in cmds:
+                print(f"  {'[dry-run] ' if args.dry_run else ''}{cmd}")
+        return 0
+
+    return 2
+
+
+def _cmd_safeguard(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
+    action = args.safeguard_action or "status"
+    if action == "status":
+        installed = sleep_recovery_installed()
+        print(f"Sleep/Resume Lockout Safeguard: {'INSTALLED' if installed else 'not installed'}")
+        if not installed:
+            print("  Run `moonpad safeguard install` to automatically restore primary display on sleep/wake.")
+        return 0
+    if action == "install":
+        moonpad_bin = shutil.which("moonpad") or "moonpad"
+        cmds = install_sleep_recovery(moonpad_bin, dry_run=args.dry_run)
+        for cmd in cmds:
+            print(f"  {'[dry-run] ' if args.dry_run else ''}{cmd}")
+        print(">>> Sleep/resume lockout safeguard installed.")
+        return 0
+    if action == "remove":
+        cmds = remove_sleep_recovery(dry_run=args.dry_run)
+        for cmd in cmds:
+            print(f"  {'[dry-run] ' if args.dry_run else ''}{cmd}")
+        print(">>> Sleep/resume lockout safeguard removed.")
+        return 0
+    return 2
+
+
+def _cmd_ui(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    def _do_extend(ctrl: TuiController) -> str:
+        _activate_virtual(
+            cfg,
+            mode="extend",
+            preset_spec=ctrl.preset,
+            position=ctrl.position,
+            scale=ctrl.scale,
+            rotate=ctrl.rotate,
+            hdr=ctrl.hdr,
+            audio=ctrl.audio,
+            connector=cfg.connector,
+            restart_service=True,
+            non_interactive=False,
+            dry_run=False,
+        )
+        return f"Extended display active ({ctrl.preset}, {ctrl.position}, rot={ctrl.rotate})."
+
+    def _do_only(ctrl: TuiController) -> str:
+        _activate_virtual(
+            cfg,
+            mode="only",
+            preset_spec=ctrl.preset,
+            position=ctrl.position,
+            scale=ctrl.scale,
+            rotate=ctrl.rotate,
+            hdr=ctrl.hdr,
+            audio=ctrl.audio,
+            connector=cfg.connector,
+            restart_service=True,
+            non_interactive=False,
+            dry_run=False,
+        )
+        return f"Tablet-only display active ({ctrl.preset}, rot={ctrl.rotate})."
+
+    def _do_mirror(_ctrl: TuiController) -> str:
+        ns = argparse.Namespace(dry_run=False)
+        _cmd_mirror(ns, cfg)
+        return "Mirroring primary display."
+
+    def _do_off(_ctrl: TuiController) -> str:
+        _deactivate_virtual(cfg, restart_service=True, non_interactive=False, dry_run=False)
+        return "Virtual display disabled; primary restored."
+
+    def _do_save(ctrl: TuiController) -> str:
+        cfg.preset = ctrl.preset
+        cfg.position = ctrl.position
+        cfg.rotate = ctrl.rotate
+        cfg.scale = ctrl.scale
+        cfg.hdr = ctrl.hdr
+        cfg.audio = ctrl.audio
+        path = cfg.save()
+        return f"Saved defaults to {path}"
+
+    return run_tui(
+        cfg,
+        TuiActions(
+            enable_extend=_do_extend,
+            enable_only=_do_only,
+            enable_mirror=_do_mirror,
+            disable=_do_off,
+            save_config=_do_save,
+        ),
+    )
+
+
+def _cmd_tray(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    return run_tray(
+        cfg,
+        on_extend=lambda c: _activate_virtual(
+            c,
+            mode="extend",
+            preset_spec=c.preset,
+            position=c.position,
+            scale=c.scale,
+            rotate=c.rotate,
+            hdr=c.hdr,
+            audio=c.audio,
+            connector=c.connector,
+            restart_service=True,
+            non_interactive=True,
+            dry_run=False,
+        ),
+        on_only=lambda c: _activate_virtual(
+            c,
+            mode="only",
+            preset_spec=c.preset,
+            position=c.position,
+            scale=c.scale,
+            rotate=c.rotate,
+            hdr=c.hdr,
+            audio=c.audio,
+            connector=c.connector,
+            restart_service=True,
+            non_interactive=True,
+            dry_run=False,
+        ),
+        on_mirror=lambda c: _cmd_mirror(argparse.Namespace(dry_run=False), c),
+        on_off=lambda c: _deactivate_virtual(
+            c, restart_service=True, non_interactive=True, dry_run=False
+        ),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="moonpad",
-        description="Sidecar for Linux: use your iPad or tablet as a wireless secondary display via Sunshine & Moonlight.",
+        description="Sidecar for Linux: use your iPad or tablet as a wireless or wired secondary display via Sunshine & Moonlight.",
     )
     parser.add_argument("--version", action="version", version=f"moonpad {__version__}")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
     # doctor
-    p_doc = sub.add_parser("doctor", help="Check system readiness, GPU encoder, DRM connectors, and Sunshine")
+    p_doc = sub.add_parser("doctor", help="Check system readiness, GPU encoder, DRM connectors, input, and Sunshine")
     p_doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON")
     p_doc.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
     p_doc.set_defaults(func=_cmd_doctor)
@@ -613,20 +989,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.set_defaults(func=_cmd_presets)
 
     # edid
-    p_edid = sub.add_parser("edid", help="Generate, export, or inspect dynamic EDID binaries")
-    p_edid.add_argument("spec", nargs="?", help="Preset ID (e.g. ipad-pro-13) or custom WxH@Hz")
+    p_edid = sub.add_parser("edid", help="Generate, export, or inspect dynamic EDID/DisplayID binaries")
+    p_edid.add_argument("spec", nargs="?", help="Preset ID (e.g. ipad-pro-13, 4k-120) or custom WxH@Hz")
     p_edid.add_argument("-o", "--output", help="Write raw EDID binary to a file")
     p_edid.add_argument("--base64", action="store_true", help="Print raw Base64 EDID only")
+    p_edid.add_argument("--hdr", action="store_true", help="Include 10-bit BT.2020 + HDR10 static metadata")
     p_edid.add_argument("--inspect-file", help="Inspect an existing EDID .bin file")
     p_edid.add_argument("--inspect-b64", help="Inspect a Base64-encoded EDID string")
     p_edid.set_defaults(func=_cmd_edid)
 
     # setup
     p_setup = sub.add_parser("setup", help="Configure Sunshine encoder, KMS capture, cursor fix, and defaults")
-    p_setup.add_argument("--preset", help="Default preset ID or WxH@Hz")
+    p_setup.add_argument("--preset", help="Default preset ID, 'auto', or WxH@Hz")
     p_setup.add_argument("--position", choices=VALID_POSITIONS, help="Default extended display placement")
+    p_setup.add_argument("--rotate", choices=VALID_ROTATIONS, help="Default virtual display rotation")
     p_setup.add_argument("--scale", type=float, help="Default fractional/integer display scale")
+    p_setup.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable 10-bit HDR10 EDID by default")
+    p_setup.add_argument("--audio", choices=VALID_AUDIO_MODES, help="Default audio routing (auto|laptop|tablet)")
     p_setup.add_argument("--connector", help="Force a specific DRM connector (e.g. HDMI-A-1)")
+    p_setup.add_argument(
+        "--virtual-backend",
+        choices=("auto", "drm-edid", "vkms", "hyprland", "sway"),
+        help="Default virtual display backend",
+    )
+    p_setup.add_argument(
+        "--layout-backend",
+        choices=("auto", "gnome", "kde", "hyprland", "sway", "niri", "cosmic", "wlr-randr", "x11"),
+        help="Default desktop layout backend",
+    )
     p_setup.add_argument(
         "--install-helper",
         action="store_true",
@@ -637,14 +1027,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Install MoonPad Sidecar app entries into Sunshine apps.json",
     )
+    p_setup.add_argument(
+        "--install-recovery",
+        action="store_true",
+        help="Install sleep/resume lockout safeguard service",
+    )
     p_setup.add_argument("--dry-run", action="store_true", help="Preview changes without modifying system")
     p_setup.set_defaults(func=_cmd_setup)
 
     # on
     p_on = sub.add_parser("on", help="Enable extended virtual tablet display and stream it via Sunshine")
-    p_on.add_argument("-p", "--preset", help="Preset ID or custom WxH@Hz")
+    p_on.add_argument("-p", "--preset", help="Preset ID, 'auto', or custom WxH@Hz")
     p_on.add_argument("--position", choices=VALID_POSITIONS, help="Placement relative to primary display")
+    p_on.add_argument("--rotate", choices=VALID_ROTATIONS, help="Virtual display rotation (normal|90|180|270)")
     p_on.add_argument("--scale", type=float, help="Display scale factor (e.g. 1.0, 1.5, 2.0)")
+    p_on.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable 10-bit HDR10 EDID")
+    p_on.add_argument("--audio", choices=VALID_AUDIO_MODES, help="Audio sink routing (auto|laptop|tablet)")
     p_on.add_argument("--connector", help="DRM connector or headless output name")
     p_on.add_argument("--no-restart", action="store_true", help="Do not restart Sunshine systemd service")
     p_on.add_argument("--dry-run", action="store_true", help="Print commands without executing")
@@ -652,9 +1050,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     # only
     p_only = sub.add_parser("only", help="Switch to virtual tablet display only (disable laptop screen)")
-    p_only.add_argument("-p", "--preset", help="Preset ID or custom WxH@Hz")
+    p_only.add_argument("-p", "--preset", help="Preset ID, 'auto', or custom WxH@Hz")
+    p_only.add_argument("--rotate", choices=VALID_ROTATIONS, help="Virtual display rotation (normal|90|180|270)")
     p_only.add_argument("--scale", type=float, help="Display scale factor")
+    p_only.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable 10-bit HDR10 EDID")
+    p_only.add_argument("--audio", choices=VALID_AUDIO_MODES, help="Audio sink routing (auto|laptop|tablet)")
     p_only.add_argument("--connector", help="DRM connector or headless output name")
+    p_only.add_argument(
+        "--confirm-timeout",
+        type=int,
+        help="Seconds to confirm before auto-restoring primary display (0 disables)",
+    )
+    p_only.add_argument("--no-confirm", action="store_true", help="Skip interactive lockout rollback prompt")
     p_only.add_argument("--no-restart", action="store_true", help="Do not restart Sunshine systemd service")
     p_only.add_argument("--dry-run", action="store_true", help="Print commands without executing")
     p_only.set_defaults(func=_cmd_only)
@@ -671,7 +1078,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_off.set_defaults(func=_cmd_off)
 
     # status
-    p_st = sub.add_parser("status", help="Show active session, Sunshine config, and DRM connectors")
+    p_st = sub.add_parser("status", help="Show active session, Sunshine config, USB link, and DRM connectors")
     p_st.set_defaults(func=_cmd_status)
 
     # install-app
@@ -679,9 +1086,12 @@ def build_parser() -> argparse.ArgumentParser:
         "install-app",
         help="Install one-tap Sidecar apps with auto-attach/detach prep-cmd hooks into Sunshine apps.json",
     )
-    p_app.add_argument("-p", "--preset", help="Preset ID or custom WxH@Hz")
+    p_app.add_argument("-p", "--preset", help="Preset ID, 'auto' (match Moonlight client), or custom WxH@Hz")
     p_app.add_argument("--position", choices=VALID_POSITIONS, help="Placement relative to primary display")
+    p_app.add_argument("--rotate", choices=VALID_ROTATIONS, help="Virtual display rotation")
     p_app.add_argument("--scale", type=float, help="Display scale factor")
+    p_app.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None, help="Include --hdr in Sunshine hook")
+    p_app.add_argument("--audio", choices=VALID_AUDIO_MODES, help="Audio routing mode in Sunshine hook")
     p_app.add_argument("--remove", action="store_true", help="Remove MoonPad entries from apps.json")
     p_app.add_argument("--dry-run", action="store_true", help="Preview without modifying files")
     p_app.set_defaults(func=_cmd_install_app)
@@ -691,9 +1101,12 @@ def build_parser() -> argparse.ArgumentParser:
     hsub = p_hook.add_subparsers(dest="hook_action", required=True)
     p_hs = hsub.add_parser("start", help="Attach virtual display before stream starts")
     p_hs.add_argument("--mode", choices=("extend", "only"), default="extend")
-    p_hs.add_argument("--preset", help="Preset ID or custom WxH@Hz")
+    p_hs.add_argument("--preset", help="Preset ID, 'auto', or custom WxH@Hz")
     p_hs.add_argument("--position", choices=VALID_POSITIONS)
+    p_hs.add_argument("--rotate", choices=VALID_ROTATIONS)
     p_hs.add_argument("--scale", type=float)
+    p_hs.add_argument("--hdr", action="store_true")
+    p_hs.add_argument("--audio", choices=VALID_AUDIO_MODES)
     p_hs.add_argument("--connector")
     p_hs.add_argument("--dry-run", action="store_true")
     p_hs.set_defaults(func=_cmd_hook)
@@ -701,6 +1114,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_he = hsub.add_parser("stop", help="Detach virtual display after stream ends")
     p_he.add_argument("--dry-run", action="store_true")
     p_he.set_defaults(func=_cmd_hook)
+
+    # usb
+    p_usb = sub.add_parser("usb", help="Wired USB-C streaming helpers (USB tethering/Ethernet, adb reverse, iproxy)")
+    usub = p_usb.add_subparsers(dest="usb_action")
+    usub.add_parser("status", help="Show detected USB tethering IPs, ADB devices, and iOS tools")
+    p_us = usub.add_parser("start", help="Configure USB TCP port forwarding (Android adb reverse or iOS iproxy)")
+    p_us.add_argument("--android", action="store_true", help="Forward Sunshine ports via adb reverse (default)")
+    p_us.add_argument("--ios", action="store_true", help="Show/prepare iPadOS iproxy TCP commands")
+    p_us.add_argument("--serial", help="Specific Android serial or iOS UDID")
+    p_us.add_argument("--dry-run", action="store_true")
+    p_ust = usub.add_parser("stop", help="Remove Android adb reverse port forwards")
+    p_ust.add_argument("--serial", help="Specific Android serial")
+    p_ust.add_argument("--dry-run", action="store_true")
+    p_usb.set_defaults(func=_cmd_usb)
+
+    # audio
+    p_aud = sub.add_parser("audio", help="Inspect or switch PipeWire/PulseAudio sinks for MoonPad")
+    asub = p_aud.add_subparsers(dest="audio_action")
+    asub.add_parser("list", help="List available audio sinks")
+    p_aset = asub.add_parser("set", help="Set default audio sink by name or PipeWire node ID")
+    p_aset.add_argument("target", help="Sink name (pactl) or node ID (wpctl)")
+    p_aset.add_argument("--dry-run", action="store_true")
+    p_aroute = asub.add_parser("route", help="Apply MoonPad audio routing policy")
+    p_aroute.add_argument("mode", choices=VALID_AUDIO_MODES)
+    p_aroute.add_argument("--dry-run", action="store_true")
+    p_aud.set_defaults(func=_cmd_audio)
+
+    # safeguard
+    p_sg = sub.add_parser("safeguard", help="Manage sleep/resume lockout recovery service for `moonpad only`")
+    ssub = p_sg.add_subparsers(dest="safeguard_action")
+    ssub.add_parser("status", help="Show sleep/resume safeguard installation status")
+    p_sgi = ssub.add_parser("install", help="Install & enable user systemd sleep/resume recovery watcher")
+    p_sgi.add_argument("--dry-run", action="store_true")
+    p_sgr = ssub.add_parser("remove", help="Disable & remove sleep/resume recovery watcher")
+    p_sgr.add_argument("--dry-run", action="store_true")
+    p_sg.set_defaults(func=_cmd_safeguard)
+
+    # ui
+    p_ui = sub.add_parser("ui", help="Launch interactive terminal dashboard (TUI)")
+    p_ui.set_defaults(func=_cmd_ui)
+
+    # tray
+    p_tray = sub.add_parser("tray", help="Launch desktop system tray indicator (requires GTK3 + AppIndicator3)")
+    p_tray.set_defaults(func=_cmd_tray)
 
     return parser
 
@@ -711,6 +1168,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = MoonpadConfig.load()
     try:
         return int(args.func(args, cfg))
-    except (ValueError, VirtualDisplayError, LayoutError) as exc:
+    except (ValueError, VirtualDisplayError, LayoutError, UsbError, AudioError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

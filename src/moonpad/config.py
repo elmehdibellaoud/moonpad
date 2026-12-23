@@ -31,9 +31,13 @@ class MoonpadConfig:
 
     preset: str = "ipad-pro-13"
     position: str = "right"  # left | right | above | below
+    rotate: str = "normal"  # normal | 90 | 180 | 270
     scale: float = 1.0
+    hdr: bool = False
+    audio: str = "auto"  # auto | laptop | tablet
+    confirm_timeout: int = 15  # seconds for `moonpad only` rollback safety (0 disables)
     virtual_backend: str = "auto"  # auto | drm-edid | hyprland | sway | vkms
-    layout_backend: str = "auto"  # auto | gnome | kde | hyprland | sway | wlr-randr | x11
+    layout_backend: str = "auto"  # auto | gnome | kde | hyprland | sway | niri | cosmic | wlr-randr | x11
     connector: str = "auto"  # e.g., HDMI-A-1 or auto
     primary_display: str = "auto"  # e.g., eDP-1 or auto
     sunshine_conf: str = ""  # empty => ~/.config/sunshine/sunshine.conf
@@ -83,6 +87,7 @@ class RuntimeState:
     logical_virtual_output: str = ""  # DE output name e.g. HDMI-1 or HEADLESS-2
     primary_output: str = ""
     previous_sunshine_output: str = ""
+    previous_audio_sink: str = ""
     layout_snapshot: dict[str, Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 

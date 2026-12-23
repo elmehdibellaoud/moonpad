@@ -1,7 +1,8 @@
-"""Built-in tablet & iPad display presets and custom resolution spec parser."""
+"""Built-in tablet & iPad display presets, custom resolution parser, and Sunshine client auto-matching."""
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 
@@ -19,16 +20,19 @@ class DevicePreset:
     aspect_label: str
     modes: tuple[DisplayMode, ...]
     description: str
+    hdr_default: bool = False
 
     @property
     def primary_mode(self) -> DisplayMode:
         return self.modes[0]
 
-    def build_edid(self) -> bytes:
+    def build_edid(self, *, hdr: bool | None = None) -> bytes:
+        use_hdr = self.hdr_default if hdr is None else hdr
         return generate_edid(
             list(self.modes),
             name=self.edid_name,
             diagonal_inches=self.diagonal_inches,
+            hdr=use_hdr,
         )
 
 
@@ -59,6 +63,20 @@ PRESETS: dict[str, DevicePreset] = {
             DisplayMode(2048, 1536, 60),
         ),
         description="120Hz preferred (2048x1536@120) for ProMotion iPads",
+    ),
+    "ipad-pro-13-native-120": DevicePreset(
+        id="ipad-pro-13-native-120",
+        display_name='iPad Pro 13" Native 120Hz OLED (DisplayID)',
+        edid_name="iPad Pro 13",
+        diagonal_inches=13.0,
+        aspect_label="4:3",
+        modes=(
+            DisplayMode(2752, 2064, 120),
+            DisplayMode(2048, 1536, 120),
+            DisplayMode(2752, 2064, 60),
+        ),
+        description="Native 2752x2064@120Hz via DisplayID 1.3 + HDR10-ready for M4 iPad Pro",
+        hdr_default=True,
     ),
     "ipad-pro-11": DevicePreset(
         id="ipad-pro-11",
@@ -152,6 +170,20 @@ PRESETS: dict[str, DevicePreset] = {
         ),
         description="Universal 1920x1080 16:9 (60Hz & 120Hz)",
     ),
+    "4k-120": DevicePreset(
+        id="4k-120",
+        display_name="4K UHD 120Hz HDR (DisplayID)",
+        edid_name="MoonPad 4K120",
+        diagonal_inches=15.6,
+        aspect_label="16:9",
+        modes=(
+            DisplayMode(3840, 2160, 120),
+            DisplayMode(3840, 2160, 60),
+            DisplayMode(2560, 1440, 120),
+        ),
+        description="4K 3840x2160@120Hz via DisplayID 1.3 + HDR10 metadata",
+        hdr_default=True,
+    ),
 }
 
 _CUSTOM_SPEC_RE = re.compile(r"^(\d{3,4})x(\d{3,4})(?:@(\d{2,3}))?$", re.IGNORECASE)
@@ -161,9 +193,74 @@ def list_presets() -> list[DevicePreset]:
     return list(PRESETS.values())
 
 
-def resolve_preset(spec: str) -> DevicePreset:
-    """Resolve either a named preset (e.g. 'ipad-pro-13') or custom 'WxH@Hz' string."""
+def parse_sunshine_client_env(env: dict[str, str] | None = None) -> tuple[DisplayMode | None, bool]:
+    """Read SUNSHINE_CLIENT_WIDTH / HEIGHT / FPS / HDR exported by Sunshine prep-cmd hooks."""
+    e = env if env is not None else dict(os.environ)
+    w_str = e.get("SUNSHINE_CLIENT_WIDTH", "").strip()
+    h_str = e.get("SUNSHINE_CLIENT_HEIGHT", "").strip()
+    fps_str = e.get("SUNSHINE_CLIENT_FPS", "").strip()
+    hdr_str = e.get("SUNSHINE_CLIENT_HDR", "").strip().lower()
+    hdr = hdr_str in ("1", "true", "yes", "on")
+
+    if not w_str or not h_str:
+        return None, hdr
+
+    try:
+        w = int(float(w_str))
+        h = int(float(h_str))
+        fps = int(round(float(fps_str))) if fps_str else 60
+        fps = max(24, min(240, fps))
+        mode = DisplayMode(w, h, fps)
+    except ValueError:
+        return None, hdr
+
+    return mode, hdr
+
+
+def resolve_client_preset(
+    env: dict[str, str] | None = None,
+    *,
+    fallback: str = "ipad-pro-13",
+) -> tuple[DevicePreset, bool]:
+    """Build a dynamic DevicePreset matching Moonlight's requested resolution/FPS/HDR.
+
+    Falls back to `fallback` preset if SUNSHINE_CLIENT_* variables are not present.
+    """
+    mode, hdr = parse_sunshine_client_env(env)
+    if mode is None:
+        fb_spec = fallback if fallback and fallback.lower() != "auto" else "ipad-pro-13"
+        fb = resolve_preset(fb_spec)
+        return fb, (hdr or fb.hdr_default)
+
+    modes: list[DisplayMode] = [mode]
+    if mode.refresh_hz != 60:
+        modes.append(DisplayMode(mode.width, mode.height, 60))
+
+    preset = DevicePreset(
+        id=f"client-{mode.width}x{mode.height}@{mode.refresh_hz}",
+        display_name=f"Moonlight Client {mode.width}x{mode.height}@{mode.refresh_hz}Hz",
+        edid_name=f"MoonPad {mode.width}",
+        diagonal_inches=12.0,
+        aspect_label=f"{mode.width / mode.height:.2f}:1",
+        modes=tuple(modes),
+        description=f"Auto-matched from Sunshine client ({mode.label}{', HDR' if hdr else ''})",
+        hdr_default=hdr,
+    )
+    return preset, hdr
+
+
+def resolve_preset(
+    spec: str,
+    *,
+    env: dict[str, str] | None = None,
+    fallback: str = "ipad-pro-13",
+) -> DevicePreset:
+    """Resolve 'auto' (Sunshine client env), a named preset, or a custom 'WxH@Hz' string."""
     key = spec.strip().lower()
+    if key == "auto":
+        preset, _hdr = resolve_client_preset(env=env, fallback=fallback)
+        return preset
+
     if key in PRESETS:
         return PRESETS[key]
 
@@ -188,5 +285,6 @@ def resolve_preset(spec: str) -> DevicePreset:
 
     available = ", ".join(PRESETS.keys())
     raise ValueError(
-        f"Unknown preset {spec!r}. Choose one of [{available}] or pass WxH@Hz (e.g. 2048x1536@60)."
+        f"Unknown preset {spec!r}. Choose 'auto', one of [{available}], "
+        "or pass WxH@Hz (e.g. 2048x1536@60)."
     )

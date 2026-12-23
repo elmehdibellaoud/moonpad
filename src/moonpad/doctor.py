@@ -6,10 +6,11 @@ import os
 import platform
 import shutil
 from dataclasses import dataclass
-from pathlib import Path
 
-from moonpad.config import MoonpadConfig, xdg_config_home
+from moonpad.audio_input import check_uinput_access, detect_audio_backend, list_audio_sinks
+from moonpad.config import MoonpadConfig, RuntimeState, xdg_config_home
 from moonpad.hardware import (
+    check_vkms_status,
     detect_desktop_environment,
     detect_gpu_encoder,
     discover_drm_connectors,
@@ -17,6 +18,7 @@ from moonpad.hardware import (
     pick_virtual_connector,
 )
 from moonpad.layout import select_layout_backend
+from moonpad.safeguard import check_stale_session, sleep_recovery_installed
 from moonpad.sunshine import (
     check_sunshine_kms_caps,
     detect_sunshine_service,
@@ -25,6 +27,7 @@ from moonpad.sunshine import (
     sunshine_service_active,
     tailscale_ipv4,
 )
+from moonpad.usb import discover_usb_interfaces
 from moonpad.virtual_display import HELPER_BIN_PATH, SUDOERS_PATH, select_virtual_backend
 
 
@@ -62,18 +65,32 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
         )
     )
 
-    # 3. DRM Connectors
+    # 3. DRM Connectors & VKMS
     connectors = discover_drm_connectors()
     primary = pick_primary_connector(connectors, cfg.primary_display)
     virtual = pick_virtual_connector(
         connectors, cfg.connector, primary_name=primary.name if primary else None
     )
+    vkms = check_vkms_status()
     if vbackend.name in ("hyprland", "sway"):
         checks.append(
             CheckResult(
                 name="Virtual Output",
                 status="PASS",
                 summary=f"Rootless compositor headless output via {vbackend.name}",
+            )
+        )
+    elif vbackend.name == "vkms":
+        checks.append(
+            CheckResult(
+                name="VKMS Virtual KMS",
+                status="PASS" if (vkms.loaded or vkms.module_available) else "FAIL",
+                summary=(
+                    f"loaded={'yes' if vkms.loaded else 'no'}, "
+                    f"configfs={'yes' if vkms.configfs_available else 'no'}, "
+                    f"module={'yes' if vkms.module_available else 'no'}"
+                ),
+                hint="" if (vkms.loaded or vkms.module_available) else "Kernel VKMS module not found.",
             )
         )
     elif virtual:
@@ -89,17 +106,22 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
             )
         )
     else:
+        vkms_hint = (
+            "VKMS kernel module is available — use `moonpad setup --virtual-backend vkms` or `sudo modprobe vkms`."
+            if vkms.module_available
+            else "Load VKMS (`sudo modprobe vkms`) or use Hyprland/Sway native headless outputs."
+        )
         checks.append(
             CheckResult(
                 name="DRM Virtual Connector",
                 status="FAIL",
                 summary=f"No unused external DRM connector found ({len(connectors)} total)",
-                hint="Load VKMS (`sudo modprobe vkms`) or use Hyprland/Sway native headless outputs.",
+                hint=vkms_hint,
             )
         )
 
-    # 4. DRM Privileged Helper (only relevant for drm-edid)
-    if vbackend.name == "drm-edid":
+    # 4. DRM Privileged Helper (only relevant for drm-edid / vkms)
+    if vbackend.name in ("drm-edid", "vkms"):
         helper_ok = HELPER_BIN_PATH.exists()
         sudoers_ok = SUDOERS_PATH.exists()
         if helper_ok and sudoers_ok:
@@ -180,11 +202,71 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
             name="Sidecar App Hooks",
             status="PASS" if apps_ok else "INFO",
             summary=f"{'Configured' if apps_ok else 'Not installed'} in {apps_path}",
-            hint="" if apps_ok else "Run `moonpad install-app` to add one-tap Moonlight Sidecar apps.",
+            hint="" if apps_ok else "Run `moonpad install-app --preset auto` to add one-tap Moonlight Sidecar apps.",
         )
     )
 
-    # 9. GNOME Software Cursor Fix
+    # 9. Touch & Apple Pencil Input (/dev/uinput)
+    uinput = check_uinput_access()
+    checks.append(
+        CheckResult(
+            name="Touch / Stylus Input",
+            status="PASS" if uinput.ok else "WARN",
+            summary=(
+                "/dev/uinput readable & writable"
+                if uinput.ok
+                else f"/dev/uinput exists={uinput.exists}, r={uinput.readable}, w={uinput.writable}"
+            ),
+            hint=uinput.hint,
+        )
+    )
+
+    # 10. Audio Routing Backend
+    audio_be = detect_audio_backend()
+    if audio_be != "none":
+        sinks = list_audio_sinks(backend=audio_be)
+        has_sun_sink = any(s.is_sunshine for s in sinks)
+        checks.append(
+            CheckResult(
+                name="Audio Routing",
+                status="PASS",
+                summary=f"{audio_be} ({len(sinks)} sink(s), sunshine_sink={'yes' if has_sun_sink else 'no'})",
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                name="Audio Routing",
+                status="INFO",
+                summary="Neither pactl nor wpctl found (audio routing disabled)",
+            )
+        )
+
+    # 11. Sleep / Lockout Safeguard
+    rec_ok = sleep_recovery_installed()
+    checks.append(
+        CheckResult(
+            name="Sleep Safeguard",
+            status="PASS" if rec_ok else "INFO",
+            summary="Installed (auto-restores primary display on sleep/wake)" if rec_ok else "Not installed",
+            hint="" if rec_ok else "Run `moonpad safeguard install` to guard against `moonpad only` lockouts on sleep.",
+        )
+    )
+
+    # 12. Stale Runtime State Check
+    state = RuntimeState.load()
+    stale = check_stale_session(state, connectors)
+    if stale.stale:
+        checks.append(
+            CheckResult(
+                name="Session State",
+                status="WARN",
+                summary=f"Stale active session detected: {stale.reason}",
+                hint="Run `moonpad off` to clean up state and restore defaults.",
+            )
+        )
+
+    # 13. GNOME Software Cursor Fix
     if de == "gnome":
         cursor_env = os.environ.get("MUTTER_DEBUG_DISABLE_HW_CURSORS") == "1"
         cursor_file = (xdg_config_home() / "environment.d" / "90-mutter-cursor.conf").exists()
@@ -202,7 +284,21 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
             )
         )
 
-    # 10. Tailscale (Optional Remote Access)
+    # 14. Wired USB Networking (Optional)
+    usb_ifaces = discover_usb_interfaces()
+    if usb_ifaces:
+        summary_ifaces = ", ".join(
+            f"{i.name}={i.ipv4 or 'no-ip'} ({i.kind})" for i in usb_ifaces
+        )
+        checks.append(
+            CheckResult(
+                name="USB Wired Link",
+                status="PASS",
+                summary=summary_ifaces,
+            )
+        )
+
+    # 15. Tailscale (Optional Remote Access)
     ts_ip = tailscale_ipv4()
     if shutil.which("tailscale"):
         checks.append(

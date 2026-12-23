@@ -46,7 +46,7 @@ class TestEdidGenerator(unittest.TestCase):
         for preset in list_presets():
             with self.subTest(preset=preset.id):
                 raw = preset.build_edid()
-                self.assertIn(len(raw), (128, 256))
+                self.assertIn(len(raw), (128, 256, 384))
                 parsed = parse_edid(raw)
                 self.assertTrue(parsed.valid_header)
                 self.assertTrue(parsed.checksums_ok)
@@ -56,6 +56,36 @@ class TestEdidGenerator(unittest.TestCase):
                 self.assertAlmostEqual(
                     parsed.modes[0].refresh_hz, preset.primary_mode.refresh_hz, delta=0.25
                 )
+
+    def test_displayid_high_clock_modes_roundtrip(self) -> None:
+        raw = generate_edid(
+            [DisplayMode(3840, 2160, 120), DisplayMode(3840, 2160, 60)],
+            name="MoonPad 4K120",
+        )
+        self.assertEqual(len(raw), 256)
+        parsed = parse_edid(raw)
+        self.assertTrue(parsed.valid_header)
+        self.assertTrue(parsed.checksums_ok)
+        self.assertEqual(parsed.modes[0].source, "displayid")
+        self.assertEqual((parsed.modes[0].width, parsed.modes[0].height), (3840, 2160))
+        self.assertAlmostEqual(parsed.modes[0].refresh_hz, 120.0, delta=0.2)
+        self.assertGreater(parsed.modes[0].pixel_clock_mhz, 655.35)
+
+    def test_hdr10_10bit_edid_roundtrip(self) -> None:
+        raw_hdr = generate_edid([DisplayMode(2752, 2064, 120)], name="OLED Pro", hdr=True)
+        self.assertEqual(len(raw_hdr), 384)
+        parsed_hdr = parse_edid(raw_hdr)
+        self.assertTrue(parsed_hdr.valid_header)
+        self.assertTrue(parsed_hdr.checksums_ok)
+        self.assertTrue(parsed_hdr.hdr_capable)
+        self.assertEqual(parsed_hdr.color_depth_bits, 10)
+        self.assertEqual(parsed_hdr.modes[0].source, "displayid")
+        self.assertEqual((parsed_hdr.modes[0].width, parsed_hdr.modes[0].height), (2752, 2064))
+
+        raw_sdr = generate_edid([DisplayMode(2048, 1536, 60)], name="SDR", hdr=False)
+        parsed_sdr = parse_edid(raw_sdr)
+        self.assertFalse(parsed_sdr.hdr_capable)
+        self.assertEqual(parsed_sdr.color_depth_bits, 8)
 
     def test_pixel_clock_limit_enforced(self) -> None:
         with self.assertRaises(ValueError) as ctx:

@@ -241,6 +241,40 @@ def detect_gpu_encoder(sys_drm: Path = Path("/sys/class/drm")) -> GpuEncoderInfo
     )
 
 
+@dataclass(frozen=True)
+class VkmsStatus:
+    loaded: bool
+    configfs_available: bool
+    module_available: bool
+
+
+def check_vkms_status(
+    sys_module: Path = Path("/sys/module/vkms"),
+    configfs_vkms: Path = Path("/sys/kernel/config/vkms"),
+) -> VkmsStatus:
+    """Check whether the Linux VKMS virtual KMS driver and its ConfigFS interface are available."""
+    loaded = sys_module.exists()
+    configfs_available = configfs_vkms.exists()
+    module_available = loaded
+    if not module_available and shutil.which("modinfo"):
+        try:
+            proc = subprocess.run(
+                ["modinfo", "-n", "vkms"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            module_available = proc.returncode == 0 and bool(proc.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            module_available = False
+    return VkmsStatus(
+        loaded=loaded,
+        configfs_available=configfs_available,
+        module_available=module_available,
+    )
+
+
 def detect_desktop_environment(env: dict[str, str] | None = None) -> str:
     """Identify the active desktop environment / compositor."""
     e = env if env is not None else dict(os.environ)
@@ -248,12 +282,18 @@ def detect_desktop_environment(env: dict[str, str] | None = None) -> str:
         return "hyprland"
     if e.get("SWAYSOCK"):
         return "sway"
+    if e.get("NIRI_SOCKET"):
+        return "niri"
 
     desktop = (e.get("XDG_CURRENT_DESKTOP", "") + ":" + e.get("DESKTOP_SESSION", "")).lower()
     if "hyprland" in desktop:
         return "hyprland"
     if "sway" in desktop:
         return "sway"
+    if "niri" in desktop:
+        return "niri"
+    if "cosmic" in desktop:
+        return "cosmic"
     if "gnome" in desktop or "ubuntu" in desktop:
         return "gnome"
     if "kde" in desktop or "plasma" in desktop:
@@ -261,6 +301,10 @@ def detect_desktop_environment(env: dict[str, str] | None = None) -> str:
 
     session_type = e.get("XDG_SESSION_TYPE", "").lower()
     if session_type == "wayland" or e.get("WAYLAND_DISPLAY"):
+        if shutil.which("niri"):
+            return "niri"
+        if shutil.which("cosmic-randr"):
+            return "cosmic"
         if shutil.which("gdctl"):
             return "gnome"
         if shutil.which("kscreen-doctor"):

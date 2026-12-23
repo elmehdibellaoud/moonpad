@@ -3,8 +3,9 @@
 Supports:
 1. Hyprland headless outputs (rootless via `hyprctl output create headless`)
 2. Sway headless outputs (rootless via `swaymsg create_output`)
-3. Linux DRM kernel EDID override + connector force-on (works on GNOME, KDE,
-   X11, and any compositor using an unused HDMI/DP port or VKMS connector)
+3. Linux VKMS virtual KMS driver (ConfigFS dynamic connectors or default Virtual-1)
+4. Linux DRM kernel EDID override + connector force-on (works on GNOME, KDE,
+   Niri, COSMIC, wlroots, and X11 using an unused HDMI/DP port or VKMS connector)
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from pathlib import Path
 from moonpad.edid import edid_to_base64
 from moonpad.hardware import (
     DrmConnector,
+    check_vkms_status,
     detect_desktop_environment,
     discover_drm_connectors,
     pick_primary_connector,
@@ -31,6 +33,8 @@ from moonpad.presets import DevicePreset
 
 HELPER_BIN_PATH = Path("/usr/local/sbin/moonpad-drm-helper")
 SUDOERS_PATH = Path("/etc/sudoers.d/moonpad-drm-helper")
+VKMS_CONFIGFS_ROOT = Path("/sys/kernel/config/vkms")
+VKMS_DEVICE_NAME = "moonpad"
 _USERNAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$")
 
 # Small self-contained atomic-write script executed under root/helper
@@ -74,11 +78,70 @@ else:
     sys.exit(2)
 """.strip()
 
+# Script to create/remove a dynamic VKMS ConfigFS virtual connector (Linux 6.15+)
+_VKMS_CONFIGFS_SCRIPT = """
+import os, shutil, sys
+from pathlib import Path
+
+action = sys.argv[1]
+dev_name = sys.argv[2]
+root = Path("/sys/kernel/config/vkms")
+dev = root / dev_name
+
+if action == "create":
+    if dev.exists():
+        sys.exit(0)
+    dev.mkdir(parents=True, exist_ok=True)
+    plane = dev / "planes" / "plane0"
+    crtc = dev / "crtcs" / "crtc0"
+    enc = dev / "encoders" / "encoder0"
+    conn = dev / "connectors" / "connector0"
+    for p in (plane, crtc, enc, conn):
+        p.mkdir(parents=True, exist_ok=True)
+    (plane / "type").write_text("1\\n")  # Primary plane
+    (plane / "possible_crtcs" / "crtc0").symlink_to(crtc)
+    (enc / "possible_crtcs" / "crtc0").symlink_to(crtc)
+    (conn / "possible_encoders" / "encoder0").symlink_to(enc)
+    (conn / "status").write_text("1\\n")  # Connected
+    (dev / "enabled").write_text("1\\n")
+elif action == "remove":
+    if not dev.exists():
+        sys.exit(0)
+    try:
+        (dev / "enabled").write_text("0\\n")
+    except OSError:
+        pass
+    for link in (
+        dev / "connectors" / "connector0" / "possible_encoders" / "encoder0",
+        dev / "encoders" / "encoder0" / "possible_crtcs" / "crtc0",
+        dev / "planes" / "plane0" / "possible_crtcs" / "crtc0",
+    ):
+        try:
+            if link.is_symlink() or link.exists():
+                link.unlink()
+        except OSError:
+            pass
+    for d in (
+        dev / "connectors" / "connector0",
+        dev / "encoders" / "encoder0",
+        dev / "crtcs" / "crtc0",
+        dev / "planes" / "plane0",
+        dev,
+    ):
+        try:
+            if d.exists():
+                d.rmdir()
+        except OSError:
+            pass
+else:
+    sys.exit(2)
+""".strip()
+
 
 @dataclass
 class VirtualDisplayResult:
     backend: str
-    connector_name: str  # e.g. HDMI-A-1 or HEADLESS-2
+    connector_name: str  # e.g. HDMI-A-1, Virtual-1, or HEADLESS-2
     commands: list[str] = field(default_factory=list)
 
 
@@ -137,7 +200,7 @@ def _atomic_drm_helper_source() -> str:
         "        if not ignore_err:\n"
         "            raise\n\n"
         "def validate_edid(raw: bytes) -> bool:\n"
-        "    if len(raw) not in (128, 256):\n"
+        "    if len(raw) not in (128, 256, 384):\n"
         "        return False\n"
         "    if raw[:8] != b'\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\x00':\n"
         "        return False\n"
@@ -232,6 +295,7 @@ class VirtualDisplayBackend:
         primary_connector: str | None = None,
         dry_run: bool = False,
         non_interactive: bool = False,
+        hdr: bool | None = None,
     ) -> VirtualDisplayResult:
         raise NotImplementedError
 
@@ -263,8 +327,8 @@ class DrmEdidBackend(VirtualDisplayBackend):
             names = ", ".join(c.name for c in connectors) or "(none)"
             raise VirtualDisplayError(
                 f"No suitable unused DRM connector found (requested={connector!r}, available: {names}). "
-                "If your laptop has no physical HDMI/DP ports, consider loading the `vkms` kernel module "
-                "(`sudo modprobe vkms`) or using a compositor with native headless outputs."
+                "If your laptop has no physical HDMI/DP ports, set `virtual_backend = vkms` "
+                "or load VKMS (`sudo modprobe vkms`)."
             )
         return chosen
 
@@ -317,9 +381,10 @@ class DrmEdidBackend(VirtualDisplayBackend):
         primary_connector: str | None = None,
         dry_run: bool = False,
         non_interactive: bool = False,
+        hdr: bool | None = None,
     ) -> VirtualDisplayResult:
         conn = self._resolve_connector(connector, primary_connector)
-        edid_bytes = preset.build_edid()
+        edid_bytes = preset.build_edid(hdr=hdr)
         edid_b64 = edid_to_base64(edid_bytes)
 
         cmd = self._build_drm_cmd("enable", conn, edid_b64, non_interactive=non_interactive)
@@ -358,6 +423,117 @@ class DrmEdidBackend(VirtualDisplayBackend):
         return [display_cmd]
 
 
+class VkmsVirtualBackend(DrmEdidBackend):
+    """True Linux VKMS virtual KMS backend with ConfigFS dynamic connector support."""
+
+    name = "vkms"
+
+    def _sudo_prefix(self, non_interactive: bool = False) -> list[str]:
+        if os.geteuid() == 0:
+            return []
+        return ["sudo", "-n"] if non_interactive else ["sudo"]
+
+    def _find_vkms_connector(self, preferred: str = "auto") -> DrmConnector | None:
+        connectors = discover_drm_connectors()
+        if preferred and preferred != "auto":
+            for c in connectors:
+                if c.name == preferred:
+                    return c
+        vkms_conns = [c for c in connectors if c.is_vkms]
+        return vkms_conns[0] if vkms_conns else None
+
+    def enable(
+        self,
+        preset: DevicePreset,
+        connector: str = "auto",
+        primary_connector: str | None = None,
+        dry_run: bool = False,
+        non_interactive: bool = False,
+        hdr: bool | None = None,
+    ) -> VirtualDisplayResult:
+        commands: list[str] = []
+        status = check_vkms_status()
+        prefix = self._sudo_prefix(non_interactive)
+
+        if not status.loaded:
+            mod_cmd = [*prefix, "modprobe", "vkms"]
+            commands.append(shlex.join(mod_cmd))
+            _run(mod_cmd, dry_run=dry_run)
+            if not dry_run:
+                _poll_until(lambda: check_vkms_status().loaded, timeout=2.0, interval=0.1)
+                status = check_vkms_status()
+
+        # Use VKMS ConfigFS if supported by kernel and no VKMS connector is currently exposed
+        vkms_conn = None if dry_run else self._find_vkms_connector(connector)
+        if vkms_conn is None and status.configfs_available:
+            cfs_cmd = [
+                *prefix,
+                "python3",
+                "-c",
+                _VKMS_CONFIGFS_SCRIPT,
+                "create",
+                VKMS_DEVICE_NAME,
+            ]
+            commands.append(f"sudo <vkms-configfs> create {VKMS_CONFIGFS_ROOT / VKMS_DEVICE_NAME}")
+            _run(cfs_cmd, dry_run=dry_run)
+            if not dry_run:
+                _poll_until(lambda: self._find_vkms_connector(connector) is not None, timeout=2.5, interval=0.1)
+                vkms_conn = self._find_vkms_connector(connector)
+
+        edid_bytes = preset.build_edid(hdr=hdr)
+        if dry_run:
+            conn_name = connector if connector not in ("", "auto") else "Virtual-1"
+            commands.append(f"sudo <atomic-drm-write> enable {conn_name} <{len(edid_bytes)}B EDID>")
+            return VirtualDisplayResult(
+                backend=self.name,
+                connector_name=conn_name,
+                commands=commands,
+            )
+
+        if vkms_conn is None:
+            raise VirtualDisplayError(
+                "VKMS is loaded but no VKMS DRM connector appeared under /sys/class/drm. "
+                "Verify your kernel supports VKMS default connectors or VKMS ConfigFS."
+            )
+
+        edid_b64 = edid_to_base64(edid_bytes)
+        drm_cmd = self._build_drm_cmd("enable", vkms_conn, edid_b64, non_interactive=non_interactive)
+        _run(drm_cmd, dry_run=False)
+        self._wait_connector_connected(vkms_conn.status_path, timeout=2.0)
+        commands.append(f"sudo <atomic-drm-write> enable {vkms_conn.name} <{len(edid_bytes)}B EDID>")
+        return VirtualDisplayResult(
+            backend=self.name,
+            connector_name=vkms_conn.name,
+            commands=commands,
+        )
+
+    def disable(
+        self,
+        connector_name: str,
+        dry_run: bool = False,
+        non_interactive: bool = False,
+    ) -> list[str]:
+        cmds = super().disable(
+            connector_name, dry_run=dry_run, non_interactive=non_interactive
+        )
+        configfs_dev = VKMS_CONFIGFS_ROOT / VKMS_DEVICE_NAME
+        if dry_run or configfs_dev.exists():
+            prefix = self._sudo_prefix(non_interactive)
+            cfs_cmd = [
+                *prefix,
+                "python3",
+                "-c",
+                _VKMS_CONFIGFS_SCRIPT,
+                "remove",
+                VKMS_DEVICE_NAME,
+            ]
+            if not dry_run:
+                _run(cfs_cmd, dry_run=False)
+            if configfs_dev.exists() or dry_run:
+                cmds.append(f"sudo <vkms-configfs> remove {configfs_dev}")
+        return cmds
+
+
 class HyprlandVirtualBackend(VirtualDisplayBackend):
     """Rootless Hyprland headless virtual monitor."""
 
@@ -385,6 +561,7 @@ class HyprlandVirtualBackend(VirtualDisplayBackend):
         primary_connector: str | None = None,
         dry_run: bool = False,
         non_interactive: bool = False,
+        hdr: bool | None = None,
     ) -> VirtualDisplayResult:
         output_name = "MOONPAD-1" if connector in ("", "auto") else connector
         create_cmd = ["hyprctl", "output", "create", "headless", output_name]
@@ -443,6 +620,7 @@ class SwayVirtualBackend(VirtualDisplayBackend):
         primary_connector: str | None = None,
         dry_run: bool = False,
         non_interactive: bool = False,
+        hdr: bool | None = None,
     ) -> VirtualDisplayResult:
         before = set() if dry_run else self._list_headless_outputs()
         create_cmd = ["swaymsg", "create_output"]
@@ -498,7 +676,9 @@ def select_virtual_backend(preference: str = "auto") -> VirtualDisplayBackend:
         return HyprlandVirtualBackend()
     if pref == "sway":
         return SwayVirtualBackend()
-    if pref in ("drm-edid", "vkms"):
+    if pref == "vkms":
+        return VkmsVirtualBackend()
+    if pref == "drm-edid":
         return DrmEdidBackend()
 
     de = detect_desktop_environment()
