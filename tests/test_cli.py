@@ -53,20 +53,61 @@ class TestCli(unittest.TestCase):
         self.assertIn("GPU Encoder", names)
 
     def test_dry_run_on_off_hook(self) -> None:
-        rc, out, err = _run_cli(["on", "--preset", "ipad-pro-13", "--position", "left", "--dry-run"])
-        self.assertEqual(rc, 0, err)
-        self.assertIn("[dry-run]", out)
-        self.assertIn("sunshine.conf: output_name", out)
+        from moonpad.hardware import DrmConnector
 
-        rc_off, out_off, err_off = _run_cli(["off", "--dry-run"])
-        self.assertEqual(rc_off, 0, err_off)
-        self.assertIn("[dry-run]", out_off)
+        fake_connectors = [
+            DrmConnector(
+                card="card0",
+                card_num=0,
+                name="eDP-1",
+                status="connected",
+                enabled="enabled",
+                status_path=Path("/sys/class/drm/card0-eDP-1/status"),
+                edid_override_path=Path("/sys/kernel/debug/dri/0/eDP-1/edid_override"),
+                is_internal=True,
+                is_vkms=False,
+            ),
+            DrmConnector(
+                card="card0",
+                card_num=0,
+                name="HDMI-A-1",
+                status="disconnected",
+                enabled="disabled",
+                status_path=Path("/sys/class/drm/card0-HDMI-A-1/status"),
+                edid_override_path=Path("/sys/kernel/debug/dri/0/HDMI-A-1/edid_override"),
+                is_internal=False,
+                is_vkms=False,
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "XDG_CONFIG_HOME": str(Path(tmp) / "cfg"),
+                "XDG_STATE_HOME": str(Path(tmp) / "state"),
+            }
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("moonpad.cli.discover_drm_connectors", return_value=fake_connectors),
+                mock.patch(
+                    "moonpad.virtual_display.discover_drm_connectors",
+                    return_value=fake_connectors,
+                ),
+            ):
+                rc, out, err = _run_cli(
+                    ["on", "--preset", "ipad-pro-13", "--position", "left", "--dry-run"]
+                )
+                self.assertEqual(rc, 0, err)
+                self.assertIn("[dry-run]", out)
+                self.assertIn("sunshine.conf: output_name", out)
 
-        rc_hook, out_hook, err_hook = _run_cli(
-            ["hook", "start", "--mode", "extend", "--preset", "2048x1536@60", "--dry-run"]
-        )
-        self.assertEqual(rc_hook, 0, err_hook)
-        self.assertNotIn("systemctl --user restart", out_hook)
+                rc_off, out_off, err_off = _run_cli(["off", "--dry-run"])
+                self.assertEqual(rc_off, 0, err_off)
+                self.assertIn("[dry-run]", out_off)
+
+                rc_hook, out_hook, err_hook = _run_cli(
+                    ["hook", "start", "--mode", "extend", "--preset", "2048x1536@60", "--dry-run"]
+                )
+                self.assertEqual(rc_hook, 0, err_hook)
+                self.assertNotIn("systemctl --user restart", out_hook)
 
     def test_supports_color_respects_no_color_and_dumb_term(self) -> None:
         fake_tty = mock.Mock()
