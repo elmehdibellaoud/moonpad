@@ -43,6 +43,7 @@ class MoonpadConfig:
     sunshine_conf: str = ""  # empty => ~/.config/sunshine/sunshine.conf
     sunshine_apps: str = ""  # empty => ~/.config/sunshine/apps.json
     sunshine_service: str = "app-dev.lizardbyte.app.Sunshine.service"
+    sunshine_output_mode: str = "auto"  # auto | name | index
     profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
     custom_presets: dict[str, dict[str, Any]] = field(default_factory=dict)
 

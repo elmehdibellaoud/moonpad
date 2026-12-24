@@ -31,7 +31,11 @@ from moonpad.sunshine import (
     tailscale_ipv4,
 )
 from moonpad.usb import discover_usb_interfaces
-from moonpad.virtual_display import HELPER_BIN_PATH, SUDOERS_PATH, select_virtual_backend
+from moonpad.virtual_display import (
+    HELPER_BIN_PATH,
+    check_drm_helper_status,
+    select_virtual_backend,
+)
 from moonpad.watch import watch_service_installed
 
 
@@ -136,14 +140,36 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
 
     # 4. DRM Privileged Helper (only relevant for drm-edid / vkms)
     if vbackend.name in ("drm-edid", "vkms"):
-        helper_ok = HELPER_BIN_PATH.exists()
-        sudoers_ok = SUDOERS_PATH.exists()
-        if helper_ok and sudoers_ok:
+        hst = check_drm_helper_status()
+        if hst.ready and not hst.outdated:
             checks.append(
                 CheckResult(
                     name="DRM Helper",
                     status="PASS",
-                    summary=f"Installed ({HELPER_BIN_PATH}) — passwordless Sidecar hooks ready",
+                    summary=(
+                        f"Installed v{hst.installed_version} ({HELPER_BIN_PATH}, verified via {hst.method}) "
+                        "— passwordless DRM + VKMS hooks ready"
+                    ),
+                )
+            )
+        elif hst.ready and hst.outdated:
+            checks.append(
+                CheckResult(
+                    name="DRM Helper",
+                    status="WARN",
+                    summary=(
+                        f"Installed legacy v{hst.installed_version} (v{hst.latest_version} adds passwordless VKMS ConfigFS)"
+                    ),
+                    hint="Re-run `moonpad setup --install-helper` to upgrade the privileged helper.",
+                )
+            )
+        elif hst.installed and not hst.sudoers_ok:
+            checks.append(
+                CheckResult(
+                    name="DRM Helper",
+                    status="WARN",
+                    summary=f"Helper binary exists ({HELPER_BIN_PATH}), but NOPASSWD sudoers rule not verified",
+                    hint="Run `moonpad setup --install-helper` to install/repair the sudoers rule.",
                 )
             )
         else:
@@ -243,8 +269,9 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
         checks.append(
             CheckResult(
                 name="Audio Routing",
-                status="PASS",
+                status="PASS" if sinks else "INFO",
                 summary=f"{audio_be} ({len(sinks)} sink(s), sunshine_sink={'yes' if has_sun_sink else 'no'})",
+                hint="" if sinks else "No active audio sinks visible in this shell session (normal over headless SSH).",
             )
         )
     else:
@@ -334,7 +361,13 @@ def run_doctor(cfg: MoonpadConfig) -> list[CheckResult]:
 
     # 13d. Sunshine output_name probe
     if virtual:
-        probe = probe_sunshine_output_name(virtual.name, conf_path=conf_path, connectors=connectors)
+        probe = probe_sunshine_output_name(
+            virtual.name,
+            conf_path=conf_path,
+            connectors=connectors,
+            output_mode=cfg.sunshine_output_mode,
+            service=svc,
+        )
         checks.append(
             CheckResult(
                 name="Sunshine Output Probe",

@@ -3,9 +3,12 @@
 Supports:
 1. Hyprland headless outputs (rootless via `hyprctl output create headless`)
 2. Sway headless outputs (rootless via `swaymsg create_output`)
-3. Linux VKMS virtual KMS driver (ConfigFS dynamic connectors or default Virtual-1)
-4. Linux DRM kernel EDID override + connector force-on (works on GNOME, KDE,
-   Niri, COSMIC, wlroots, and X11 using an unused HDMI/DP port or VKMS connector)
+3. GNOME native virtual monitors (rootless via `org.gnome.Mutter.ScreenCast` RecordVirtual)
+4. KDE Plasma 6 native virtual outputs (rootless via KWin D-Bus)
+5. Linux VKMS virtual KMS driver (ConfigFS dynamic connectors or default Virtual-1,
+   now supported passwordlessly through `moonpad-drm-helper` v2)
+6. Linux DRM kernel EDID override + connector force-on (GNOME, KDE, Niri, COSMIC,
+   wlroots, and X11 using an unused HDMI/DP port or VKMS connector)
 """
 
 from __future__ import annotations
@@ -37,9 +40,11 @@ from moonpad.presets import DevicePreset
 
 HELPER_BIN_PATH = Path("/usr/local/sbin/moonpad-drm-helper")
 SUDOERS_PATH = Path("/etc/sudoers.d/moonpad-drm-helper")
+HELPER_VERSION = 2
 VKMS_CONFIGFS_ROOT = Path("/sys/kernel/config/vkms")
 VKMS_DEVICE_NAME = "moonpad"
 _USERNAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$")
+_HELPER_VER_RE = re.compile(r"^MOONPAD_HELPER_VERSION\s*=\s*(\d+)", re.MULTILINE)
 
 # Small self-contained atomic-write script executed under root/helper
 _ATOMIC_DRM_SCRIPT = """
@@ -84,7 +89,7 @@ else:
 
 # Script to create/remove a dynamic VKMS ConfigFS virtual connector (Linux 6.15+)
 _VKMS_CONFIGFS_SCRIPT = """
-import os, shutil, sys
+import sys
 from pathlib import Path
 
 action = sys.argv[1]
@@ -142,6 +147,29 @@ else:
 """.strip()
 
 
+@dataclass(frozen=True)
+class DrmHelperStatus:
+    """Status of /usr/local/sbin/moonpad-drm-helper and its NOPASSWD sudoers permission."""
+
+    installed: bool
+    sudoers_ok: bool
+    installed_version: int  # 0 if not installed, 1 for legacy, 2+ for VKMS-capable
+    latest_version: int = HELPER_VERSION
+    method: str = "none"  # sudo-l | file-check | root | none
+
+    @property
+    def ready(self) -> bool:
+        return self.installed and self.sudoers_ok
+
+    @property
+    def outdated(self) -> bool:
+        return self.installed and self.installed_version < self.latest_version
+
+    @property
+    def supports_vkms(self) -> bool:
+        return self.installed and self.installed_version >= 2
+
+
 @dataclass
 class VirtualDisplayResult:
     backend: str
@@ -175,13 +203,67 @@ def _poll_until(predicate, timeout: float = 2.0, interval: float = 0.1) -> bool:
         time.sleep(interval)
 
 
+def _read_helper_version(helper_path: Path = HELPER_BIN_PATH) -> int:
+    if not helper_path.exists():
+        return 0
+    try:
+        text = helper_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return 1
+    m = _HELPER_VER_RE.search(text)
+    return int(m.group(1)) if m else 1
+
+
+def check_drm_helper_status(
+    helper_path: Path = HELPER_BIN_PATH,
+    sudoers_path: Path = SUDOERS_PATH,
+) -> DrmHelperStatus:
+    """Check helper installation, version, and passwordless sudo permission.
+
+    Uses `sudo -n -l <helper>` so checks work reliably even when `/etc/sudoers.d`
+    is mode `0750 root:root` (where `Path.exists()` returns False for normal users).
+    """
+    installed = helper_path.exists()
+    ver = _read_helper_version(helper_path) if installed else 0
+    if not installed:
+        return DrmHelperStatus(installed=False, sudoers_ok=False, installed_version=0, method="none")
+
+    if os.geteuid() == 0:
+        return DrmHelperStatus(installed=True, sudoers_ok=True, installed_version=ver, method="root")
+
+    if shutil.which("sudo"):
+        try:
+            proc = subprocess.run(
+                ["sudo", "-n", "-l", str(helper_path)],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0 and str(helper_path) in proc.stdout:
+                return DrmHelperStatus(
+                    installed=True, sudoers_ok=True, installed_version=ver, method="sudo-l"
+                )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if sudoers_path.exists():
+        return DrmHelperStatus(
+            installed=True, sudoers_ok=True, installed_version=ver, method="file-check"
+        )
+    return DrmHelperStatus(installed=True, sudoers_ok=False, installed_version=ver, method="none")
+
+
 def _atomic_drm_helper_source() -> str:
     """Return a hardened standalone helper script suitable for /usr/local/sbin/moonpad-drm-helper."""
     return (
         "#!/usr/bin/env python3\n"
-        '"""Privileged helper for MoonPad DRM EDID override & connector toggle."""\n'
-        "import base64, os, re, sys\n\n"
+        '"""Privileged helper for MoonPad DRM EDID override & VKMS ConfigFS management."""\n'
+        "import base64, os, re, shutil, subprocess, sys\n"
+        "from pathlib import Path\n\n"
+        f"MOONPAD_HELPER_VERSION = {HELPER_VERSION}\n"
         'CONN_RE = re.compile(r"^[A-Za-z0-9-]+$")\n'
+        'VKMS_DEV_RE = re.compile(r"^[a-z0-9_-]{1,32}$")\n'
         'INTERNAL_PREFIXES = ("eDP-", "LVDS-", "DSI-")\n\n'
         "def find_connector(name: str):\n"
         "    if not CONN_RE.match(name):\n"
@@ -210,10 +292,77 @@ def _atomic_drm_helper_source() -> str:
         "    if raw[:8] != b'\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\x00':\n"
         "        return False\n"
         "    return all(sum(raw[i:i+128]) % 256 == 0 for i in range(0, len(raw), 128))\n\n"
+        "def validate_vkms_name(name: str) -> str:\n"
+        "    if not VKMS_DEV_RE.match(name):\n"
+        '        raise SystemExit(f"Invalid VKMS device name: {name}")\n'
+        "    return name\n\n"
+        "def vkms_load():\n"
+        '    modprobe = shutil.which("modprobe") or "/sbin/modprobe"\n'
+        '    res = subprocess.run([modprobe, "vkms"], capture_output=True, text=True)\n'
+        "    if res.returncode != 0:\n"
+        '        raise SystemExit(f"modprobe vkms failed: {(res.stderr or res.stdout).strip()}")\n\n'
+        "def vkms_configfs(action: str, name: str):\n"
+        "    dev_name = validate_vkms_name(name)\n"
+        '    dev = Path("/sys/kernel/config/vkms") / dev_name\n'
+        '    if action == "create":\n'
+        "        if dev.exists():\n"
+        "            return\n"
+        "        dev.mkdir(parents=True, exist_ok=True)\n"
+        '        plane = dev / "planes" / "plane0"\n'
+        '        crtc = dev / "crtcs" / "crtc0"\n'
+        '        enc = dev / "encoders" / "encoder0"\n'
+        '        conn = dev / "connectors" / "connector0"\n'
+        "        for p in (plane, crtc, enc, conn):\n"
+        "            p.mkdir(parents=True, exist_ok=True)\n"
+        '        (plane / "type").write_text("1\\n")\n'
+        '        (plane / "possible_crtcs" / "crtc0").symlink_to(crtc)\n'
+        '        (enc / "possible_crtcs" / "crtc0").symlink_to(crtc)\n'
+        '        (conn / "possible_encoders" / "encoder0").symlink_to(enc)\n'
+        '        (conn / "status").write_text("1\\n")\n'
+        '        (dev / "enabled").write_text("1\\n")\n'
+        '    elif action == "remove":\n'
+        "        if not dev.exists():\n"
+        "            return\n"
+        "        try:\n"
+        '            (dev / "enabled").write_text("0\\n")\n'
+        "        except OSError:\n"
+        "            pass\n"
+        "        for link in (\n"
+        '            dev / "connectors" / "connector0" / "possible_encoders" / "encoder0",\n'
+        '            dev / "encoders" / "encoder0" / "possible_crtcs" / "crtc0",\n'
+        '            dev / "planes" / "plane0" / "possible_crtcs" / "crtc0",\n'
+        "        ):\n"
+        "            try:\n"
+        "                if link.is_symlink() or link.exists():\n"
+        "                    link.unlink()\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "        for d in (\n"
+        '            dev / "connectors" / "connector0",\n'
+        '            dev / "encoders" / "encoder0",\n'
+        '            dev / "crtcs" / "crtc0",\n'
+        '            dev / "planes" / "plane0",\n'
+        "            dev,\n"
+        "        ):\n"
+        "            try:\n"
+        "                if d.exists():\n"
+        "                    d.rmdir()\n"
+        "            except OSError:\n"
+        "                pass\n\n"
         "def main():\n"
+        "    if len(sys.argv) < 2:\n"
+        '        raise SystemExit("Usage: moonpad-drm-helper <enable|disable|vkms-load|vkms-create|vkms-remove> ...")\n'
+        "    action = sys.argv[1]\n"
+        '    if action == "vkms-load":\n'
+        "        vkms_load()\n"
+        "        return\n"
+        '    if action in ("vkms-create", "vkms-remove"):\n'
+        '        dev_name = sys.argv[2] if len(sys.argv) >= 3 else "moonpad"\n'
+        '        vkms_configfs("create" if action == "vkms-create" else "remove", dev_name)\n'
+        "        return\n"
         "    if len(sys.argv) < 3:\n"
         '        raise SystemExit("Usage: moonpad-drm-helper <enable|disable> <connector> [edid_b64]")\n'
-        "    action, connector = sys.argv[1], sys.argv[2]\n"
+        "    connector = sys.argv[2]\n"
         "    status_path, edid_path = find_connector(connector)\n"
         '    if action == "enable":\n'
         "        if len(sys.argv) != 4:\n"
@@ -243,13 +392,13 @@ def sudoers_rule_for_user(username: str) -> str:
 
 
 def install_drm_helper(username: str, dry_run: bool = False) -> list[str]:
-    """Install /usr/local/sbin/moonpad-drm-helper and its validated NOPASSWD sudoers rule."""
+    """Install /usr/local/sbin/moonpad-drm-helper (v2, DRM + VKMS) and its validated NOPASSWD sudoers rule."""
     cmds: list[str] = []
     helper_src = _atomic_drm_helper_source()
     sudoers_src = sudoers_rule_for_user(username)
 
     if dry_run:
-        cmds.append(f"sudo install -m 0755 <helper> {HELPER_BIN_PATH}")
+        cmds.append(f"sudo install -m 0755 <helper v{HELPER_VERSION}> {HELPER_BIN_PATH}")
         cmds.append(f"sudo visudo -cf <tmp> && sudo install -m 0440 <sudoers> {SUDOERS_PATH}")
         return cmds
 
@@ -443,7 +592,7 @@ class DrmEdidBackend(VirtualDisplayBackend):
 
 
 class VkmsVirtualBackend(DrmEdidBackend):
-    """True Linux VKMS virtual KMS backend with ConfigFS dynamic connector support."""
+    """True Linux VKMS virtual KMS backend with ConfigFS dynamic connector & helper v2 support."""
 
     name = "vkms"
 
@@ -451,6 +600,28 @@ class VkmsVirtualBackend(DrmEdidBackend):
         if os.geteuid() == 0:
             return []
         return ["sudo", "-n"] if non_interactive else ["sudo"]
+
+    def _helper_supports_vkms(self) -> bool:
+        return HELPER_BIN_PATH.exists() and _read_helper_version(HELPER_BIN_PATH) >= 2
+
+    def _vkms_load_cmd(self, non_interactive: bool = False) -> tuple[list[str], str]:
+        prefix = self._sudo_prefix(non_interactive)
+        if self._helper_supports_vkms():
+            cmd = [*prefix, str(HELPER_BIN_PATH), "vkms-load"]
+            return cmd, shlex.join(cmd)
+        cmd = [*prefix, "modprobe", "vkms"]
+        return cmd, shlex.join(cmd)
+
+    def _vkms_configfs_cmd(
+        self, action: str, dev_name: str, non_interactive: bool = False
+    ) -> tuple[list[str], str]:
+        prefix = self._sudo_prefix(non_interactive)
+        if self._helper_supports_vkms():
+            sub = "vkms-create" if action == "create" else "vkms-remove"
+            cmd = [*prefix, str(HELPER_BIN_PATH), sub, dev_name]
+            return cmd, shlex.join(cmd)
+        cmd = [*prefix, "python3", "-c", _VKMS_CONFIGFS_SCRIPT, action, dev_name]
+        return cmd, f"sudo <vkms-configfs> {action} {VKMS_CONFIGFS_ROOT / dev_name}"
 
     def _find_vkms_connector(
         self, preferred: str = "auto", exclude_connectors: set[str] | None = None
@@ -477,32 +648,32 @@ class VkmsVirtualBackend(DrmEdidBackend):
     ) -> VirtualDisplayResult:
         commands: list[str] = []
         status = check_vkms_status()
-        prefix = self._sudo_prefix(non_interactive)
+        safe_dev = (
+            VKMS_DEVICE_NAME
+            if slot_name == "default"
+            else (re.sub(r"[^a-z0-9_-]", "", f"moonpad-{slot_name.lower()}")[:32] or VKMS_DEVICE_NAME)
+        )
 
         if not status.loaded:
-            mod_cmd = [*prefix, "modprobe", "vkms"]
-            commands.append(shlex.join(mod_cmd))
+            mod_cmd, mod_disp = self._vkms_load_cmd(non_interactive=non_interactive)
+            commands.append(mod_disp)
             _run(mod_cmd, dry_run=dry_run)
             if not dry_run:
                 _poll_until(lambda: check_vkms_status().loaded, timeout=2.0, interval=0.1)
                 status = check_vkms_status()
 
-        # Use VKMS ConfigFS if supported by kernel and no VKMS connector is currently exposed
-        vkms_conn = None if dry_run else self._find_vkms_connector(connector)
+        vkms_conn = None if dry_run else self._find_vkms_connector(connector, exclude_connectors)
         if vkms_conn is None and status.configfs_available:
-            cfs_cmd = [
-                *prefix,
-                "python3",
-                "-c",
-                _VKMS_CONFIGFS_SCRIPT,
-                "create",
-                VKMS_DEVICE_NAME,
-            ]
-            commands.append(f"sudo <vkms-configfs> create {VKMS_CONFIGFS_ROOT / VKMS_DEVICE_NAME}")
+            cfs_cmd, cfs_disp = self._vkms_configfs_cmd("create", safe_dev, non_interactive=non_interactive)
+            commands.append(cfs_disp)
             _run(cfs_cmd, dry_run=dry_run)
             if not dry_run:
-                _poll_until(lambda: self._find_vkms_connector(connector) is not None, timeout=2.5, interval=0.1)
-                vkms_conn = self._find_vkms_connector(connector)
+                _poll_until(
+                    lambda: self._find_vkms_connector(connector, exclude_connectors) is not None,
+                    timeout=2.5,
+                    interval=0.1,
+                )
+                vkms_conn = self._find_vkms_connector(connector, exclude_connectors)
 
         edid_bytes = preset.build_edid(hdr=hdr)
         if dry_run:
@@ -512,6 +683,7 @@ class VkmsVirtualBackend(DrmEdidBackend):
                 backend=self.name,
                 connector_name=conn_name,
                 commands=commands,
+                extra={"vkms_device": safe_dev},
             )
 
         if vkms_conn is None:
@@ -529,6 +701,7 @@ class VkmsVirtualBackend(DrmEdidBackend):
             backend=self.name,
             connector_name=vkms_conn.name,
             commands=commands,
+            extra={"vkms_device": safe_dev},
         )
 
     def disable(
@@ -541,21 +714,13 @@ class VkmsVirtualBackend(DrmEdidBackend):
         cmds = super().disable(
             connector_name, dry_run=dry_run, non_interactive=non_interactive, extra=extra
         )
-        configfs_dev = VKMS_CONFIGFS_ROOT / VKMS_DEVICE_NAME
+        dev_name = str((extra or {}).get("vkms_device") or VKMS_DEVICE_NAME)
+        configfs_dev = VKMS_CONFIGFS_ROOT / dev_name
         if dry_run or configfs_dev.exists():
-            prefix = self._sudo_prefix(non_interactive)
-            cfs_cmd = [
-                *prefix,
-                "python3",
-                "-c",
-                _VKMS_CONFIGFS_SCRIPT,
-                "remove",
-                VKMS_DEVICE_NAME,
-            ]
+            cfs_cmd, cfs_disp = self._vkms_configfs_cmd("remove", dev_name, non_interactive=non_interactive)
             if not dry_run:
                 _run(cfs_cmd, dry_run=False)
-            if configfs_dev.exists() or dry_run:
-                cmds.append(f"sudo <vkms-configfs> remove {configfs_dev}")
+            cmds.append(cfs_disp)
         return cmds
 
 
@@ -706,9 +871,9 @@ class SwayVirtualBackend(VirtualDisplayBackend):
         return [shlex.join(cmd)]
 
 
-# Rootless GNOME Mutter ScreenCast virtual monitor session holder
+# Rootless GNOME Mutter ScreenCast virtual monitor session holder with GLib.MainLoop & Stream.Start()
 _GNOME_VIRTUAL_HOLDER_SCRIPT = """
-import signal, sys, time
+import signal, sys
 import gi
 from gi.repository import Gio, GLib
 
@@ -721,7 +886,9 @@ sc = Gio.DBusProxy.new_sync(
     "org.gnome.Mutter.ScreenCast",
     None,
 )
-sess_path = sc.call_sync("CreateSession", GLib.Variant("(a{sv})", ({},)), Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+sess_path = sc.call_sync(
+    "CreateSession", GLib.Variant("(a{sv})", ({},)), Gio.DBusCallFlags.NONE, -1, None
+).unpack()[0]
 sess = Gio.DBusProxy.new_sync(
     bus, Gio.DBusProxyFlags.NONE, None,
     "org.gnome.Mutter.ScreenCast", sess_path, "org.gnome.Mutter.ScreenCast.Session", None
@@ -733,22 +900,36 @@ props = {
 stream_path = sess.call_sync(
     "RecordVirtual", GLib.Variant("(a{sv})", (props,)), Gio.DBusCallFlags.NONE, -1, None
 ).unpack()[0]
+stream = Gio.DBusProxy.new_sync(
+    bus, Gio.DBusProxyFlags.NONE, None,
+    "org.gnome.Mutter.ScreenCast", stream_path, "org.gnome.Mutter.ScreenCast.Stream", None
+)
+
+def _on_signal(_proxy, _sender, sig_name, params):
+    if sig_name == "PipeWireStreamAdded":
+        node_id = params.unpack()[0]
+        print(f"PIPEWIRE_NODE {node_id}", flush=True)
+
+stream.connect("g-signal", _on_signal)
 sess.call_sync("Start", None, Gio.DBusCallFlags.NONE, -1, None)
-print(f"READY {sess_path} {stream_path}", flush=True)
-
-running = True
-def _stop(_sig, _frame):
-    global running
-    running = False
-
-signal.signal(signal.SIGTERM, _stop)
-signal.signal(signal.SIGINT, _stop)
-while running:
-    time.sleep(0.25)
 try:
-    sess.call_sync("Stop", None, Gio.DBusCallFlags.NONE, -1, None)
+    stream.call_sync("Start", None, Gio.DBusCallFlags.NONE, -1, None)
 except Exception:
     pass
+print(f"READY {sess_path} {stream_path}", flush=True)
+
+loop = GLib.MainLoop()
+
+def _shutdown(_sig=None, _frame=None):
+    try:
+        sess.call_sync("Stop", None, Gio.DBusCallFlags.NONE, -1, None)
+    except Exception:
+        pass
+    loop.quit()
+
+signal.signal(signal.SIGTERM, _shutdown)
+signal.signal(signal.SIGINT, _shutdown)
+loop.run()
 """.strip()
 
 
@@ -764,6 +945,14 @@ class GnomeNativeVirtualBackend(VirtualDisplayBackend):
         if proc.returncode != 0:
             return set()
         return set(re.findall(r"Monitor\s+([^\s(]+)", proc.stdout))
+
+    def _gi_available(self) -> bool:
+        try:
+            import gi  # type: ignore[import-not-found]
+            from gi.repository import Gio, GLib  # type: ignore[import-not-found]  # noqa: F401
+            return True
+        except ImportError:
+            return False
 
     def enable(
         self,
@@ -787,6 +976,12 @@ class GnomeNativeVirtualBackend(VirtualDisplayBackend):
                 connector_name="Meta-0",
                 commands=[display_cmd],
                 extra={"native_virtual": True},
+            )
+
+        if not self._gi_available():
+            raise VirtualDisplayError(
+                "GNOME native virtual monitor requires PyGObject (`python3-gi`). "
+                "Install `python3-gi` or fall back to `--virtual-backend drm-edid` / `vkms`."
             )
 
         info = check_native_wayland_virtual_support("gnome")
@@ -821,7 +1016,7 @@ class GnomeNativeVirtualBackend(VirtualDisplayBackend):
             added = sorted(after - before)
             return bool(added)
 
-        _poll_until(_detect_new, timeout=3.0, interval=0.15)
+        _poll_until(_detect_new, timeout=3.5, interval=0.15)
         if proc.poll() is not None:
             err = (proc.stderr.read() if proc.stderr else "").strip()
             raise VirtualDisplayError(
@@ -854,7 +1049,7 @@ class GnomeNativeVirtualBackend(VirtualDisplayBackend):
 
 
 class KdeNativeVirtualBackend(VirtualDisplayBackend):
-    """Rootless KDE Plasma 6 virtual output via KWin / ScreenCast portal."""
+    """Rootless KDE Plasma 6 virtual output via KWin D-Bus (`qdbus6`/`qdbus`/`gdbus`)."""
 
     name = "kde-native"
 
@@ -866,6 +1061,26 @@ class KdeNativeVirtualBackend(VirtualDisplayBackend):
             return set()
         cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", proc.stdout)
         return set(re.findall(r"Output:\s+\d+\s+([^\s]+)", cleaned))
+
+    def _build_kwin_call(self, method: str, args: list[str]) -> list[str] | None:
+        qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+        if qdbus:
+            return [qdbus, "org.kde.KWin", "/VirtualOutput", method, *args]
+        gdbus = shutil.which("gdbus")
+        if gdbus:
+            return [
+                gdbus,
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.KWin",
+                "--object-path",
+                "/VirtualOutput",
+                "--method",
+                f"org.kde.KWin.VirtualOutput.{method}",
+                *args,
+            ]
+        return None
 
     def enable(
         self,
@@ -889,7 +1104,7 @@ class KdeNativeVirtualBackend(VirtualDisplayBackend):
                 backend=self.name,
                 connector_name=f"Virtual-{out_label}",
                 commands=[display_cmd],
-                extra={"native_virtual": True},
+                extra={"kde_virtual_label": out_label, "native_virtual": True},
             )
 
         info = check_native_wayland_virtual_support("kde")
@@ -900,18 +1115,13 @@ class KdeNativeVirtualBackend(VirtualDisplayBackend):
             )
 
         before = self._list_kscreen_outputs()
-        qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
-        if not qdbus:
+        cmd = self._build_kwin_call("create", [out_label, str(mode.width), str(mode.height)])
+        if not cmd:
             raise VirtualDisplayError(
-                "KDE native virtual monitor requires `qdbus6`/`qdbus` or KWin ScreenCast portal; "
-                "use `drm-edid` or `vkms` as fallback."
+                "KDE native virtual monitor requires `qdbus6`, `qdbus`, or `gdbus`; "
+                "use `--virtual-backend drm-edid` or `vkms` as fallback."
             )
-        proc = subprocess.run(
-            [qdbus, "org.kde.KWin", "/VirtualOutput", "create", out_label, str(mode.width), str(mode.height)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
             raise VirtualDisplayError(
@@ -945,14 +1155,10 @@ class KdeNativeVirtualBackend(VirtualDisplayBackend):
     ) -> list[str]:
         label = (extra or {}).get("kde_virtual_label", connector_name)
         cmd_desc = f"kwin-virtual-output remove {label}"
-        qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
-        if not dry_run and qdbus:
-            subprocess.run(
-                [qdbus, "org.kde.KWin", "/VirtualOutput", "remove", str(label)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+        if not dry_run:
+            cmd = self._build_kwin_call("remove", [str(label)])
+            if cmd:
+                subprocess.run(cmd, capture_output=True, text=True, check=False)
         return [cmd_desc]
 
 

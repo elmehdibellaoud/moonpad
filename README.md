@@ -207,7 +207,7 @@ Run `moonpad presets` to see additional secondary modes included in each EDID.
 | --- | --- |
 | `moonpad doctor [--json]` | Audit GPU encoder, DRM/VKMS, `/dev/uinput`, audio, safeguards, and Sunshine |
 | `moonpad presets` | List built-in tablet display presets |
-| `moonpad setup` | Configure Sunshine KMS capture, encoder, cursor fix, defaults, helper, and safeguard |
+| `moonpad setup` | Configure Sunshine KMS capture, encoder, cursor fix, output mode, defaults, helper v2 (DRM + VKMS), and safeguard |
 | `moonpad wizard [--dry-run]` | Interactive 60-second setup wizard |
 | `moonpad on` | Enable extended virtual display (`--profile`, `--preset`, `--position`, `--rotate`, `--scale auto`, `--hdr`, `--audio`, `--name`) |
 | `moonpad only` | Switch to virtual tablet display only (with `--confirm-timeout` lockout rollback) |
@@ -216,7 +216,7 @@ Run `moonpad presets` to see additional secondary modes included in each EDID.
 | `moonpad status` | Show active slots, USB wired link, services, Sunshine config, and DRM connectors |
 | `moonpad profile [list\|apply\|save\|delete\|save-preset]` | Launch or save named workflow profiles & custom tablet presets |
 | `moonpad install-app` | Install or `--remove` Sidecar apps in Sunshine `apps.json` (`--preset auto`, `--scale auto`) |
-| `moonpad tune [list\|apply <profile>\|--probe-output]` | Apply Sunshine quality/latency profiles (`reading\|promotion\|battery\|usb`) or probe `output_name` |
+| `moonpad tune [list\|apply <profile>\|--probe-output [--apply]]` | Apply Sunshine quality/latency profiles (`reading\|promotion\|battery\|usb`) or probe/apply `output_name` |
 | `moonpad usb [status\|start\|stop]` | Wired USB-C tethering/Ethernet discovery, Android `adb reverse`, and iOS `iproxy` |
 | `moonpad watch [run\|status\|install\|remove]` | Plug-and-play USB-C attach/detach daemon & Sunshine crash recovery |
 | `moonpad audio [list\|set\|route]` | Inspect or switch PipeWire / PulseAudio sinks (`auto\|laptop\|tablet`) |

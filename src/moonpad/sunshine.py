@@ -461,7 +461,59 @@ class OutputNameProbe:
     configured_value: str
     recommended_value: str
     kms_index: int | None
+    source: str  # config | sunshine-log | drm-order | forced-mode
     notes: str
+
+
+def parse_sunshine_display_log(log_text: str) -> dict[str, str]:
+    """Parse Sunshine KMS log lines mapping connector names (e.g. HDMI-A-1) to reported index/ID."""
+    mapping: dict[str, str] = {}
+    for line in log_text.splitlines():
+        # Pattern 1: "Monitor 1 is HDMI-A-1" / "Display 0 is eDP-1"
+        m1 = re.search(r"(?:Monitor|Display)\s+(\d+)\s+(?:is|:)\s+([A-Za-z0-9-]+)", line, re.IGNORECASE)
+        if m1:
+            mapping[m1.group(2)] = m1.group(1)
+            continue
+        # Pattern 2: "KMS display [1]: HDMI-A-1" / "Found display [1]: DP-1"
+        m2 = re.search(r"(?:KMS\s+display|Found\s+display)\s*\[(\d+)\]\s*:?\s*([A-Za-z0-9-]+)", line, re.IGNORECASE)
+        if m2:
+            mapping[m2.group(2)] = m2.group(1)
+            continue
+        # Pattern 3: "Found display [HDMI-A-1]" (name-based Sunshine build)
+        m3 = re.search(r"Found\s+display\s*\[([A-Za-z]+-[A-Za-z0-9-]+)\]", line, re.IGNORECASE)
+        if m3:
+            mapping[m3.group(1)] = m3.group(1)
+    return mapping
+
+
+def read_recent_sunshine_logs(
+    service: str = "",
+    *,
+    log_path: Path | None = None,
+) -> str:
+    """Read recent Sunshine logs from sunshine.log or user journalctl (best-effort, fast timeout)."""
+    candidate = log_path or (xdg_config_home() / "sunshine" / "sunshine.log")
+    if candidate.exists():
+        try:
+            text = candidate.read_text(encoding="utf-8", errors="ignore")
+            return "\n".join(text.splitlines()[-150:])
+        except OSError:
+            pass
+
+    if service and shutil.which("journalctl"):
+        try:
+            proc = subprocess.run(
+                ["journalctl", "--user", "-u", service, "-n", "120", "--no-pager"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
 
 
 def probe_sunshine_output_name(
@@ -469,10 +521,14 @@ def probe_sunshine_output_name(
     *,
     conf_path: Path | None = None,
     connectors: list[DrmConnector] | None = None,
+    output_mode: str = "auto",
+    log_text: str | None = None,
+    service: str = "",
 ) -> OutputNameProbe:
     """Inspect Sunshine output_name format (connector name vs numeric KMS index)."""
     conf = read_sunshine_conf(conf_path) if conf_path else {}
     configured = conf.get("output_name", "")
+    mode = (output_mode or "auto").strip().lower()
 
     connected = [c for c in (connectors or []) if c.status == "connected"]
     kms_index: int | None = None
@@ -480,19 +536,59 @@ def probe_sunshine_output_name(
         if c.name == connector_name:
             kms_index = idx
             break
+    if kms_index is None and connectors:
+        # When virtual connector is currently disconnected, it will typically appear right after connected outputs
+        if any(c.name == connector_name for c in connectors):
+            kms_index = len(connected)
 
-    # Newer Sunshine KMS builds accept either numeric index (0, 1, ...) or DRM connector name;
-    # if user's sunshine.conf already uses numeric indices, preserve numeric style and warn clearly.
+    logs = log_text if log_text is not None else read_recent_sunshine_logs(service)
+    log_map = parse_sunshine_display_log(logs) if logs else {}
+    logged_id = log_map.get(connector_name)
+    if logged_id and logged_id.isdigit():
+        kms_index = int(logged_id)
+
+    if mode == "name":
+        return OutputNameProbe(
+            connector_name=connector_name,
+            configured_value=configured or "(unset)",
+            recommended_value=connector_name,
+            kms_index=kms_index,
+            source="forced-mode",
+            notes=f"sunshine_output_mode=name -> using connector name `{connector_name}`.",
+        )
+
+    if mode == "index":
+        idx_str = str(kms_index if kms_index is not None else 1)
+        return OutputNameProbe(
+            connector_name=connector_name,
+            configured_value=configured or "(unset)",
+            recommended_value=idx_str,
+            kms_index=kms_index,
+            source="forced-mode",
+            notes=f"sunshine_output_mode=index -> using KMS display index `{idx_str}` for {connector_name}.",
+        )
+
     if configured.isdigit() and kms_index is not None:
         return OutputNameProbe(
             connector_name=connector_name,
             configured_value=configured,
             recommended_value=str(kms_index),
             kms_index=kms_index,
+            source="config",
             notes=(
                 f"sunshine.conf uses numeric output_name={configured}. "
                 f"Connector {connector_name} maps to KMS display index {kms_index}."
             ),
+        )
+
+    if logged_id:
+        return OutputNameProbe(
+            connector_name=connector_name,
+            configured_value=configured or "(unset)",
+            recommended_value=logged_id,
+            kms_index=kms_index,
+            source="sunshine-log",
+            notes=f"Detected `{connector_name}` -> `{logged_id}` from recent Sunshine KMS logs.",
         )
 
     idx_note = f" (KMS index {kms_index})" if kms_index is not None else ""
@@ -501,9 +597,30 @@ def probe_sunshine_output_name(
         configured_value=configured or "(unset)",
         recommended_value=connector_name,
         kms_index=kms_index,
+        source="drm-order",
         notes=(
             f"Recommended output_name = {connector_name}{idx_note}. "
-            "If your Sunshine build requires numeric indices under KMS, set `output_name = "
-            f"{kms_index if kms_index is not None else 1}`."
+            "If your Sunshine build requires numeric indices under KMS, run "
+            "`moonpad setup --sunshine-output-mode index` or set "
+            f"`output_name = {kms_index if kms_index is not None else 1}`."
         ),
     )
+
+
+def resolve_sunshine_output_value(
+    connector_name: str,
+    *,
+    conf_path: Path | None = None,
+    connectors: list[DrmConnector] | None = None,
+    output_mode: str = "auto",
+    service: str = "",
+) -> str:
+    """Return the value to write into sunshine.conf `output_name` for `connector_name`."""
+    probe = probe_sunshine_output_name(
+        connector_name,
+        conf_path=conf_path,
+        connectors=connectors,
+        output_mode=output_mode,
+        service=service,
+    )
+    return probe.recommended_value

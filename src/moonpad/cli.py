@@ -77,6 +77,7 @@ from moonpad.sunshine import (
     probe_sunshine_output_name,
     read_sunshine_conf,
     remove_moonpad_apps,
+    resolve_sunshine_output_value,
     restart_sunshine,
     set_sunshine_keys,
     sunshine_service_active,
@@ -420,9 +421,16 @@ def _activate_virtual(
     if not dry_run:
         state.save()
 
+    sunshine_out_val = resolve_sunshine_output_value(
+        vres.connector_name,
+        conf_path=conf_path,
+        connectors=None if dry_run else discover_drm_connectors(),
+        output_mode=cfg.sunshine_output_mode,
+        service=cfg.sunshine_service,
+    )
     conf_actions = set_sunshine_keys(
         conf_path,
-        {"output_name": vres.connector_name},
+        {"output_name": sunshine_out_val},
         dry_run=dry_run,
     )
     if dry_run:
@@ -758,6 +766,8 @@ def _cmd_setup(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         cfg.virtual_backend = args.virtual_backend
     if args.layout_backend:
         cfg.layout_backend = args.layout_backend
+    if args.sunshine_output_mode:
+        cfg.sunshine_output_mode = args.sunshine_output_mode
 
     de = detect_desktop_environment()
     gpu = detect_gpu_encoder()
@@ -954,16 +964,29 @@ def _cmd_tune(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
             connectors, cfg.connector, primary_name=prim.name if prim else None
         )
         target = virt.name if virt else (cfg.connector if cfg.connector != "auto" else "HDMI-A-1")
+        svc = detect_sunshine_service(cfg.sunshine_service)
         probe = probe_sunshine_output_name(
-            target, conf_path=cfg.resolved_sunshine_conf(), connectors=connectors
+            target,
+            conf_path=cfg.resolved_sunshine_conf(),
+            connectors=connectors,
+            output_mode=cfg.sunshine_output_mode,
+            service=svc,
         )
         print("Sunshine Output Name Probe\n")
         print(f"  Connector:   {probe.connector_name}")
         print(f"  Configured:  {probe.configured_value}")
-        print(f"  Recommended: {probe.recommended_value}")
+        print(f"  Recommended: {probe.recommended_value} (source={probe.source})")
         if probe.kms_index is not None:
             print(f"  KMS Index:   {probe.kms_index}")
         print(f"  Notes:       {probe.notes}")
+        if args.apply:
+            acts = set_sunshine_keys(
+                cfg.resolved_sunshine_conf(),
+                {"output_name": probe.recommended_value},
+                dry_run=args.dry_run,
+            )
+            for act in acts:
+                print(f"  {'[dry-run] ' if args.dry_run else ''}{act}")
         return 0
 
     action = args.tune_action or "list"
@@ -1573,6 +1596,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Default desktop layout backend",
     )
     p_setup.add_argument(
+        "--sunshine-output-mode",
+        choices=("auto", "name", "index"),
+        help="How to write Sunshine output_name (auto, DRM connector name, or numeric KMS index)",
+    )
+    p_setup.add_argument(
         "--enable-fractional-scaling",
         action="store_true",
         help="Enable GNOME `scale-monitor-framebuffer` experimental feature",
@@ -1689,6 +1717,8 @@ def build_parser() -> argparse.ArgumentParser:
     # tune
     p_tune = sub.add_parser("tune", help="Apply Sunshine quality/latency profiles or probe output_name")
     p_tune.add_argument("--probe-output", action="store_true", help="Probe Sunshine output_name connector vs KMS index")
+    p_tune.add_argument("--apply", action="store_true", help="Write probed output_name to sunshine.conf")
+    p_tune.add_argument("--dry-run", action="store_true", help="Preview without modifying files")
     tsub = p_tune.add_subparsers(dest="tune_action")
     tsub.add_parser("list", help="List available Sunshine tuning profiles")
     p_ta = tsub.add_parser("apply", help="Apply a tuning profile to sunshine.conf")
