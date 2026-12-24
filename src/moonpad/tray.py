@@ -9,6 +9,7 @@ from typing import Callable
 from moonpad.config import MoonpadConfig, RuntimeState
 from moonpad.layout import VALID_POSITIONS, VALID_ROTATIONS
 from moonpad.presets import PRESETS
+from moonpad.profiles import custom_presets_from_config, list_profiles
 
 
 def tray_available() -> tuple[bool, str]:
@@ -46,6 +47,7 @@ def run_tray(
     on_only: Callable[[MoonpadConfig], None],
     on_mirror: Callable[[MoonpadConfig], None],
     on_off: Callable[[MoonpadConfig], None],
+    on_profile: Callable[[str], None] | None = None,
 ) -> int:
     """Start the MoonPad desktop system tray indicator."""
     ok, detail = tray_available()
@@ -111,9 +113,21 @@ def run_tray(
 
     menu.append(Gtk.SeparatorMenuItem())
 
+    # Workflow Profiles submenu
+    if on_profile is not None:
+        prof_menu = Gtk.Menu()
+        for prof in list_profiles(cfg):
+            pr_item = Gtk.MenuItem(label=f"{prof.id} ({prof.mode}, {prof.rotate}°)")
+            pr_item.connect("activate", lambda _w, pid=prof.id: _run_bg(lambda: on_profile(pid)))
+            prof_menu.append(pr_item)
+        prof_root = Gtk.MenuItem(label="Workflow Profiles")
+        prof_root.set_submenu(prof_menu)
+        menu.append(prof_root)
+
     # Preset submenu
     preset_menu = Gtk.Menu()
-    for pid in ["auto", *PRESETS.keys()]:
+    custom_ids = list(custom_presets_from_config(cfg).keys())
+    for pid in ["auto", *PRESETS.keys(), *custom_ids]:
         pitem = Gtk.MenuItem(label=pid)
 
         def _pick_preset(_w, chosen=pid) -> None:

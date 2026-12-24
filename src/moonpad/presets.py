@@ -199,8 +199,12 @@ PRESETS: dict[str, DevicePreset] = {
 _CUSTOM_SPEC_RE = re.compile(r"^(\d{3,4})x(\d{3,4})(?:@(\d{2,3}))?$", re.IGNORECASE)
 
 
-def list_presets() -> list[DevicePreset]:
-    return list(PRESETS.values())
+def list_presets(extra_presets: dict[str, DevicePreset] | None = None) -> list[DevicePreset]:
+    if not extra_presets:
+        return list(PRESETS.values())
+    merged = dict(PRESETS)
+    merged.update(extra_presets)
+    return list(merged.values())
 
 
 def parse_sunshine_client_env(env: dict[str, str] | None = None) -> tuple[DisplayMode | None, bool]:
@@ -264,12 +268,16 @@ def resolve_preset(
     *,
     env: dict[str, str] | None = None,
     fallback: str = "ipad-pro-13",
+    extra_presets: dict[str, DevicePreset] | None = None,
 ) -> DevicePreset:
-    """Resolve 'auto' (Sunshine client env), a named preset, or a custom 'WxH@Hz' string."""
+    """Resolve 'auto' (Sunshine client env), a user/built-in preset, or a custom 'WxH@Hz' string."""
     key = spec.strip().lower()
     if key == "auto":
         preset, _hdr = resolve_client_preset(env=env, fallback=fallback)
         return preset
+
+    if extra_presets and key in extra_presets:
+        return extra_presets[key]
 
     if key in PRESETS:
         return PRESETS[key]

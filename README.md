@@ -7,8 +7,8 @@
 - **Dynamic EDID 1.4 + CEA-861 (HDR10/BT.2020) + DisplayID 1.3 generator**: Builds spec-compliant CVT-RB timings on the fly for iPad/tablet aspect ratios, high-bandwidth modes >655.35 MHz (native iPad Pro 13" `2752x2064@120Hz`, `4K@120Hz`), and 10-bit HDR10 metadata.
 - **Zero-hardware & rootless virtual displays**: Rootless headless outputs on Hyprland and Sway; rootless native Wayland virtual monitors (`gnome-native` via Mutter ScreenCast / `kde-native` on Plasma 6); kernel DRM `edid_override` (via atomic `write()`) or managed **VKMS / VKMS ConfigFS** across GNOME, KDE, Niri, COSMIC, wlroots, and X11.
 - **Multi-DE layout engine with Auto-DPI, snapshots & multi-tablet slots**: Positions, Auto-DPI scales (`--scale auto` + GNOME fractional scaling fix), and rotates (`normal`, `90`, `180`, `270`) one or more named virtual displays (`--name ipad`) across GNOME (`gdctl`), KDE (`kscreen-doctor`), Hyprland, Sway, Niri, COSMIC (`cosmic-randr`), wlroots (`wlr-randr`), and X11 (`xrandr`), restoring full multi-monitor layouts on detach.
-- **One-tap Sidecar hooks, tuning profiles & setup wizard**: Adds `MoonPad Extended` and `MoonPad Tablet Only` to Sunshine's `apps.json` (`--preset auto`), includes curated Sunshine quality/latency profiles (`moonpad tune`), and a 60-second guided setup (`moonpad wizard`).
-- **Plug-and-play USB-C watch, audio routing, safeguards, TUI, Tray & completions**: Includes `moonpad usb`, `moonpad watch` (auto-attach on USB plug + Sunshine crash recovery), PipeWire/PulseAudio sink switching (`moonpad audio`), `/dev/uinput` touch/Apple Pencil checks, `moonpad only` rollback + sleep recovery (`moonpad safeguard`), `moonpad ui` TUI, optional GTK3 tray (`moonpad tray`), and shell completions (`moonpad completion`).
+- **One-tap Sidecar hooks, workflow profiles, tuning & wizard**: Adds `MoonPad Extended` and `MoonPad Tablet Only` to Sunshine's `apps.json` (`--preset auto`), one-command workspaces (`moonpad profile coding|drawing|reading|movie|travel` + custom presets), Sunshine quality/latency profiles (`moonpad tune`), and a 60-second setup wizard (`moonpad wizard`).
+- **Local Web UI, TUI, Tray, USB watch & completions**: Zero-dependency Local Web UI (`moonpad web`, controllable from laptop or iPad Safari with drag-and-drop arrangement & QR pairing), `moonpad usb`, `moonpad watch` (auto-attach on USB plug + Sunshine crash recovery), PipeWire/PulseAudio sink switching (`moonpad audio`), `/dev/uinput` touch/Apple Pencil checks, `moonpad only` rollback + sleep recovery (`moonpad safeguard`), `moonpad ui` TUI, optional GTK3 tray (`moonpad tray`), and shell completions (`moonpad completion`).
 - **Zero PyPI dependencies**: Pure Python 3.10+ standard library.
 
 ---
@@ -92,6 +92,11 @@ uv tool install --editable .
    moonpad on --name phone --position left --preset fhd-16x9
    moonpad off ipad     # or: moonpad off --all
 
+   # One-command workflow profiles (coding, drawing, reading, movie, travel, or custom)
+   moonpad profile apply coding
+   moonpad on --profile drawing
+   moonpad profile save-preset galaxy-tab-s9 2960x1848@120 --diagonal 14.6 --hdr
+
    # Apply curated Sunshine quality/latency tuning profiles
    moonpad tune apply reading    # reading | promotion | battery | usb
 
@@ -104,7 +109,8 @@ uv tool install --editable .
    # Turn off virtual display and restore full physical monitor layout
    moonpad off
 
-   # Interactive TUI dashboard or desktop tray icon
+   # Local Web UI (laptop or iPad browser via --lan + QR code), TUI, or system tray
+   moonpad web --lan
    moonpad ui
    moonpad tray
    ```
@@ -203,17 +209,19 @@ Run `moonpad presets` to see additional secondary modes included in each EDID.
 | `moonpad presets` | List built-in tablet display presets |
 | `moonpad setup` | Configure Sunshine KMS capture, encoder, cursor fix, defaults, helper, and safeguard |
 | `moonpad wizard [--dry-run]` | Interactive 60-second setup wizard |
-| `moonpad on` | Enable extended virtual display (`--preset`, `--position`, `--rotate`, `--scale auto`, `--hdr`, `--audio`, `--name`) |
+| `moonpad on` | Enable extended virtual display (`--profile`, `--preset`, `--position`, `--rotate`, `--scale auto`, `--hdr`, `--audio`, `--name`) |
 | `moonpad only` | Switch to virtual tablet display only (with `--confirm-timeout` lockout rollback) |
 | `moonpad mirror` | Tear down virtual display and stream primary screen directly |
 | `moonpad off [name\|--all]` | Disable named slot or all virtual displays, restoring layout & audio sink |
 | `moonpad status` | Show active slots, USB wired link, services, Sunshine config, and DRM connectors |
+| `moonpad profile [list\|apply\|save\|delete\|save-preset]` | Launch or save named workflow profiles & custom tablet presets |
 | `moonpad install-app` | Install or `--remove` Sidecar apps in Sunshine `apps.json` (`--preset auto`, `--scale auto`) |
 | `moonpad tune [list\|apply <profile>\|--probe-output]` | Apply Sunshine quality/latency profiles (`reading\|promotion\|battery\|usb`) or probe `output_name` |
 | `moonpad usb [status\|start\|stop]` | Wired USB-C tethering/Ethernet discovery, Android `adb reverse`, and iOS `iproxy` |
 | `moonpad watch [run\|status\|install\|remove]` | Plug-and-play USB-C attach/detach daemon & Sunshine crash recovery |
 | `moonpad audio [list\|set\|route]` | Inspect or switch PipeWire / PulseAudio sinks (`auto\|laptop\|tablet`) |
 | `moonpad safeguard [status\|install\|remove]` | Manage sleep/resume lockout recovery service |
+| `moonpad web [--lan] [--port 47995] [--pin PIN]` | Launch zero-dependency Local Web UI with visual arrangement & QR pairing |
 | `moonpad completion <bash\|zsh\|fish>` | Print zero-dependency shell tab-completion script |
 | `moonpad ui` | Interactive terminal dashboard (curses TUI) |
 | `moonpad tray` | Optional desktop system tray indicator (GTK3 + AppIndicator3) |

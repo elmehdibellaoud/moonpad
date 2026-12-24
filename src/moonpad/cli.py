@@ -51,6 +51,15 @@ from moonpad.presets import (
     resolve_client_preset,
     resolve_preset,
 )
+from moonpad.profiles import (
+    custom_presets_from_config,
+    delete_custom_preset,
+    delete_profile,
+    list_profiles,
+    resolve_profile,
+    save_custom_preset,
+    save_profile,
+)
 from moonpad.safeguard import (
     check_stale_session,
     confirm_or_rollback,
@@ -96,6 +105,7 @@ from moonpad.watch import (
     run_watch_loop,
     watch_service_installed,
 )
+from moonpad.web import DEFAULT_WEB_PORT, WebActions, run_web_server
 from moonpad.wizard import run_wizard
 
 
@@ -119,15 +129,17 @@ def _badge(status: str, color: bool = True) -> str:
     return codes.get(status, f"[{status}]")
 
 
-def _cmd_presets(_args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
+def _cmd_presets(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     print("Available tablet & iPad display presets:\n")
     print(f"  {'PRESET ID':<24} {'PRIMARY MODE':<16} {'ASPECT':<9} DESCRIPTION")
     print(f"  {'-' * 24} {'-' * 16} {'-' * 9} {'-' * 45}")
-    for p in list_presets():
+    custom = custom_presets_from_config(cfg)
+    for p in list_presets(extra_presets=custom):
         hdr_tag = " [HDR]" if p.hdr_default else ""
+        user_tag = " [user]" if p.id in custom else ""
         print(
             f"  {p.id:<24} {p.primary_mode.label:<16} {p.aspect_label:<9} "
-            f"{p.display_name}{hdr_tag}"
+            f"{p.display_name}{hdr_tag}{user_tag}"
         )
         extra = ", ".join(m.label for m in p.modes[1:])
         if extra:
@@ -139,7 +151,7 @@ def _cmd_presets(_args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
     return 0
 
 
-def _cmd_edid(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
+def _cmd_edid(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     if args.inspect_b64:
         raw = base64.b64decode(args.inspect_b64)
         parsed = parse_edid(raw)
@@ -156,7 +168,7 @@ def _cmd_edid(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
         print("ERROR: Provide a preset/WxH@Hz spec or --inspect-file / --inspect-b64", file=sys.stderr)
         return 2
 
-    preset = resolve_preset(args.spec)
+    preset = resolve_preset(args.spec, extra_presets=custom_presets_from_config(cfg))
     hdr = True if args.hdr else None
     raw = preset.build_edid(hdr=hdr)
 
@@ -234,13 +246,14 @@ def _resolve_preset_and_hdr(
     cfg: MoonpadConfig,
     explicit_hdr: bool | None,
 ):
+    custom = custom_presets_from_config(cfg)
     if spec.strip().lower() == "auto":
         fallback = cfg.preset if cfg.preset.lower() != "auto" else "ipad-pro-13"
         preset, client_hdr = resolve_client_preset(fallback=fallback)
         hdr = explicit_hdr if explicit_hdr is not None else (client_hdr or cfg.hdr)
         return preset, hdr
 
-    preset = resolve_preset(spec)
+    preset = resolve_preset(spec, extra_presets=custom)
     if explicit_hdr is not None:
         hdr = explicit_hdr
     else:
@@ -560,7 +573,55 @@ def _deactivate_virtual(
     return 0
 
 
+def _apply_workflow_profile(
+    cfg: MoonpadConfig,
+    profile_name: str,
+    *,
+    restart_service: bool = True,
+    non_interactive: bool = False,
+    dry_run: bool = False,
+    slot_name: str = "default",
+) -> int:
+    prof = resolve_profile(profile_name, cfg)
+    print(f">>> Applying workflow profile '{prof.id}': {prof.description}")
+    if prof.tune_profile:
+        gpu = detect_gpu_encoder()
+        _tp, t_actions = apply_tune_profile(
+            cfg.resolved_sunshine_conf(),
+            prof.tune_profile,
+            gpu,
+            dry_run=dry_run,
+        )
+        if dry_run:
+            for act in t_actions:
+                print(f"  [dry-run] {act}")
+    return _activate_virtual(
+        cfg,
+        mode=prof.mode,
+        preset_spec=prof.preset,
+        position=prof.position,
+        scale=prof.scale,
+        rotate=prof.rotate,
+        hdr=prof.hdr,
+        audio=prof.audio,
+        connector=cfg.connector,
+        restart_service=restart_service,
+        non_interactive=non_interactive,
+        dry_run=dry_run,
+        slot_name=slot_name,
+    )
+
+
 def _cmd_on(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    if getattr(args, "profile", None):
+        return _apply_workflow_profile(
+            cfg,
+            args.profile,
+            restart_service=not args.no_restart,
+            non_interactive=False,
+            dry_run=args.dry_run,
+            slot_name=args.name or "default",
+        )
     scale_val = parse_scale_arg(args.scale) if args.scale is not None else cfg.scale
     return _activate_virtual(
         cfg,
@@ -580,23 +641,41 @@ def _cmd_on(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
 
 
 def _cmd_only(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
-    scale_val = parse_scale_arg(args.scale) if args.scale is not None else cfg.scale
     slot = args.name or "default"
-    rc = _activate_virtual(
-        cfg,
-        mode="only",
-        preset_spec=args.preset or cfg.preset,
-        position=cfg.position,
-        scale=scale_val if scale_val is not None else 1.0,
-        rotate=args.rotate or cfg.rotate,
-        hdr=args.hdr,
-        audio=args.audio or cfg.audio,
-        connector=args.connector or cfg.connector,
-        restart_service=not args.no_restart,
-        non_interactive=False,
-        dry_run=args.dry_run,
-        slot_name=slot,
-    )
+    if getattr(args, "profile", None):
+        prof = resolve_profile(args.profile, cfg)
+        rc = _activate_virtual(
+            cfg,
+            mode="only",
+            preset_spec=args.preset or prof.preset,
+            position=prof.position,
+            scale=parse_scale_arg(args.scale) if args.scale is not None else prof.scale,
+            rotate=args.rotate or prof.rotate,
+            hdr=prof.hdr if args.hdr is None else args.hdr,
+            audio=args.audio or prof.audio,
+            connector=args.connector or cfg.connector,
+            restart_service=not args.no_restart,
+            non_interactive=False,
+            dry_run=args.dry_run,
+            slot_name=slot,
+        )
+    else:
+        scale_val = parse_scale_arg(args.scale) if args.scale is not None else cfg.scale
+        rc = _activate_virtual(
+            cfg,
+            mode="only",
+            preset_spec=args.preset or cfg.preset,
+            position=cfg.position,
+            scale=scale_val if scale_val is not None else 1.0,
+            rotate=args.rotate or cfg.rotate,
+            hdr=args.hdr,
+            audio=args.audio or cfg.audio,
+            connector=args.connector or cfg.connector,
+            restart_service=not args.no_restart,
+            non_interactive=False,
+            dry_run=args.dry_run,
+            slot_name=slot,
+        )
     if rc != 0 or args.dry_run or args.no_confirm:
         return rc
 
@@ -1151,6 +1230,186 @@ def _cmd_watch(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
     return 2
 
 
+def _cmd_profile(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    action = args.profile_action or "list"
+    if action == "list":
+        print("Available workflow profiles:\n")
+        print(f"  {'PROFILE':<14} {'MODE':<8} {'PRESET':<24} {'LAYOUT':<22} TUNE")
+        print(f"  {'-' * 14} {'-' * 8} {'-' * 24} {'-' * 22} {'-' * 10}")
+        for p in list_profiles(cfg):
+            tag = "" if p.builtin else " [user]"
+            layout = f"{p.position}, rot={p.rotate}, s={p.scale}"
+            print(f"  {p.id:<14} {p.mode:<8} {p.preset:<24} {layout:<22} {p.tune_profile or '-'}{tag}")
+            print(f"  {'':<14} {p.description}")
+        print("\nApply with: moonpad profile apply <name>  (or: moonpad on --profile <name>)")
+        return 0
+
+    if action == "apply":
+        return _apply_workflow_profile(
+            cfg,
+            args.name,
+            restart_service=not args.no_restart,
+            non_interactive=False,
+            dry_run=args.dry_run,
+            slot_name=args.slot or "default",
+        )
+
+    if action == "save":
+        prof = save_profile(
+            cfg,
+            args.name,
+            mode=args.mode,
+            preset=args.preset or cfg.preset,
+            position=args.position or cfg.position,
+            rotate=args.rotate or cfg.rotate,
+            scale=args.scale if args.scale is not None else cfg.scale,
+            hdr=cfg.hdr if args.hdr is None else args.hdr,
+            audio=args.audio or cfg.audio,
+            tune_profile=args.tune or "",
+            description=args.description or "",
+            dry_run=args.dry_run,
+        )
+        prefix = "[dry-run] Would save" if args.dry_run else ">>> Saved"
+        print(
+            f"{prefix} workflow profile '{prof.id}' "
+            f"(mode={prof.mode}, preset={prof.preset}, pos={prof.position}, rot={prof.rotate}, scale={prof.scale})"
+        )
+        return 0
+
+    if action == "delete":
+        removed = delete_profile(cfg, args.name, dry_run=args.dry_run)
+        if removed:
+            print(f">>> Deleted user profile '{args.name}'.")
+        else:
+            print(f">>> No user-defined profile named '{args.name}' found (built-ins cannot be deleted).")
+        return 0
+
+    if action == "save-preset":
+        spec = args.resolution.strip().lower()
+        parts = spec.split("@")
+        dims = parts[0].split("x")
+        if len(dims) != 2:
+            raise ValueError(f"Expected WxH[@Hz] resolution, got {args.resolution!r}")
+        w, h = int(dims[0]), int(dims[1])
+        hz = int(parts[1]) if len(parts) == 2 else 60
+        preset = save_custom_preset(
+            cfg,
+            args.id,
+            w,
+            h,
+            hz,
+            diagonal_inches=args.diagonal,
+            hdr_default=bool(args.hdr),
+            display_name=args.label or "",
+            dry_run=args.dry_run,
+        )
+        prefix = "[dry-run] Would save" if args.dry_run else ">>> Saved"
+        print(f"{prefix} custom preset '{preset.id}' ({preset.primary_mode.label}, {preset.diagonal_inches:g}\")")
+        return 0
+
+    if action == "delete-preset":
+        removed = delete_custom_preset(cfg, args.id, dry_run=args.dry_run)
+        if removed:
+            print(f">>> Deleted custom preset '{args.id}'.")
+        else:
+            print(f">>> No user custom preset named '{args.id}' found.")
+        return 0
+
+    return 2
+
+
+def _cmd_web(args: argparse.Namespace, cfg: MoonpadConfig) -> int:
+    actions = WebActions(
+        enable_extend=lambda b: (
+            _activate_virtual(
+                cfg,
+                mode="extend",
+                preset_spec=str(b.get("preset") or cfg.preset),
+                position=str(b.get("position") or cfg.position),
+                scale=b["scale"] if b.get("scale") is not None else cfg.scale,
+                rotate=str(b.get("rotate") or cfg.rotate),
+                hdr=bool(b["hdr"]) if "hdr" in b else cfg.hdr,
+                audio=str(b.get("audio") or cfg.audio),
+                connector=cfg.connector,
+                restart_service=True,
+                non_interactive=True,
+                dry_run=False,
+                slot_name=str(b.get("name") or "default"),
+            ),
+            f"Extended display active ({b.get('preset', cfg.preset)}).",
+        )[1],
+        enable_only=lambda b: (
+            _activate_virtual(
+                cfg,
+                mode="only",
+                preset_spec=str(b.get("preset") or cfg.preset),
+                position=str(b.get("position") or cfg.position),
+                scale=b["scale"] if b.get("scale") is not None else cfg.scale,
+                rotate=str(b.get("rotate") or cfg.rotate),
+                hdr=bool(b["hdr"]) if "hdr" in b else cfg.hdr,
+                audio=str(b.get("audio") or cfg.audio),
+                connector=cfg.connector,
+                restart_service=True,
+                non_interactive=True,
+                dry_run=False,
+                slot_name=str(b.get("name") or "default"),
+            ),
+            f"Tablet-only display active ({b.get('preset', cfg.preset)}).",
+        )[1],
+        enable_mirror=lambda: (
+            _cmd_mirror(argparse.Namespace(dry_run=False), cfg),
+            "Mirroring primary display.",
+        )[1],
+        disable=lambda b: (
+            _deactivate_virtual(
+                cfg,
+                restart_service=True,
+                non_interactive=True,
+                dry_run=False,
+                slot_name=str(b["name"]) if b.get("name") and b.get("name") != "default" else None,
+                disable_all=not (b.get("name") and b.get("name") != "default"),
+            ),
+            "Virtual display disabled; primary restored.",
+        )[1],
+        apply_profile=lambda name: (
+            _apply_workflow_profile(cfg, name, restart_service=True, non_interactive=True, dry_run=False),
+            f"Applied workflow profile '{name}'.",
+        )[1],
+        apply_tune=lambda prof: (
+            apply_tune_profile(cfg.resolved_sunshine_conf(), prof, detect_gpu_encoder(), dry_run=False),
+            f"Applied Sunshine tune profile '{prof}'.",
+        )[1],
+        save_config=lambda b: _web_save_config(cfg, b),
+    )
+    return run_web_server(
+        cfg,
+        actions,
+        host=args.host,
+        port=args.port,
+        lan=args.lan,
+        pin=args.pin or "",
+    )
+
+
+def _web_save_config(cfg: MoonpadConfig, body: dict) -> str:
+    if body.get("preset"):
+        cfg.preset = str(body["preset"])
+    if body.get("position") in VALID_POSITIONS:
+        cfg.position = str(body["position"])
+    if body.get("rotate") in VALID_ROTATIONS:
+        cfg.rotate = str(body["rotate"])
+    if body.get("scale") is not None:
+        parsed = parse_scale_arg(body["scale"])
+        if parsed is not None:
+            cfg.scale = parsed
+    if "hdr" in body:
+        cfg.hdr = bool(body["hdr"])
+    if body.get("audio") in VALID_AUDIO_MODES:
+        cfg.audio = str(body["audio"])
+    path = cfg.save()
+    return f"Saved defaults to {path}"
+
+
 def _cmd_completion(args: argparse.Namespace, _cfg: MoonpadConfig) -> int:
     print(generate_completion(args.shell), end="")
     return 0
@@ -1259,6 +1518,9 @@ def _cmd_tray(_args: argparse.Namespace, cfg: MoonpadConfig) -> int:
         on_off=lambda c: _deactivate_virtual(
             c, restart_service=True, non_interactive=True, dry_run=False, disable_all=True
         ),
+        on_profile=lambda name: _apply_workflow_profile(
+            cfg, name, restart_service=True, non_interactive=True, dry_run=False
+        ),
     )
 
 
@@ -1340,6 +1602,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # on
     p_on = sub.add_parser("on", help="Enable extended virtual tablet display and stream it via Sunshine")
+    p_on.add_argument("--profile", help="Apply a named workflow profile (e.g. coding, drawing, reading)")
     p_on.add_argument("-p", "--preset", help="Preset ID, 'auto', or custom WxH@Hz")
     p_on.add_argument("--position", choices=VALID_POSITIONS, help="Placement relative to primary display")
     p_on.add_argument("--rotate", choices=VALID_ROTATIONS, help="Virtual display rotation (normal|90|180|270)")
@@ -1354,6 +1617,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # only
     p_only = sub.add_parser("only", help="Switch to virtual tablet display only (disable laptop screen)")
+    p_only.add_argument("--profile", help="Apply a named workflow profile in tablet-only mode")
     p_only.add_argument("-p", "--preset", help="Preset ID, 'auto', or custom WxH@Hz")
     p_only.add_argument("--rotate", choices=VALID_ROTATIONS, help="Virtual display rotation (normal|90|180|270)")
     p_only.add_argument("--scale", help="Display scale ('auto' for Auto-DPI, or float)")
@@ -1482,6 +1746,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_wrm = wsub.add_parser("remove", help="Disable & remove moonpad-watch.service")
     p_wrm.add_argument("--dry-run", action="store_true")
     p_wt.set_defaults(func=_cmd_watch)
+
+    # profile
+    p_prof = sub.add_parser("profile", help="Manage and launch named workflow profiles & custom tablet presets")
+    prsub = p_prof.add_subparsers(dest="profile_action")
+    prsub.add_parser("list", help="List built-in and user workflow profiles")
+    p_pa = prsub.add_parser("apply", help="Apply a workflow profile (display + audio + Sunshine tune)")
+    p_pa.add_argument("name", help="Profile name (e.g. coding, drawing, reading, movie, travel)")
+    p_pa.add_argument("--slot", help="Optional multi-tablet slot name")
+    p_pa.add_argument("--no-restart", action="store_true", help="Do not restart Sunshine")
+    p_pa.add_argument("--dry-run", action="store_true")
+    p_ps = prsub.add_parser("save", help="Save a custom named workflow profile")
+    p_ps.add_argument("name", help="Profile name (lowercase letters, digits, '-' or '_')")
+    p_ps.add_argument("--mode", choices=("extend", "only"), default="extend")
+    p_ps.add_argument("-p", "--preset", help="Preset ID, 'auto', or WxH@Hz")
+    p_ps.add_argument("--position", choices=VALID_POSITIONS)
+    p_ps.add_argument("--rotate", choices=VALID_ROTATIONS)
+    p_ps.add_argument("--scale", help="'auto' or float")
+    p_ps.add_argument("--hdr", action=argparse.BooleanOptionalAction, default=None)
+    p_ps.add_argument("--audio", choices=VALID_AUDIO_MODES)
+    p_ps.add_argument("--tune", help="Sunshine tune profile (reading|promotion|battery|usb)")
+    p_ps.add_argument("--description", help="Short description")
+    p_ps.add_argument("--dry-run", action="store_true")
+    p_pd = prsub.add_parser("delete", help="Delete a user-defined workflow profile")
+    p_pd.add_argument("name")
+    p_pd.add_argument("--dry-run", action="store_true")
+    p_psp = prsub.add_parser("save-preset", help="Save a named custom tablet display preset")
+    p_psp.add_argument("id", help="Custom preset ID (e.g. galaxy-tab-s9)")
+    p_psp.add_argument("resolution", help="Resolution spec WxH or WxH@Hz (e.g. 2960x1848@120)")
+    p_psp.add_argument("--diagonal", type=float, default=12.0, help="Physical diagonal size in inches (for Auto-DPI)")
+    p_psp.add_argument("--hdr", action="store_true", help="Enable HDR10 by default for this preset")
+    p_psp.add_argument("--label", help="Human-readable display name")
+    p_psp.add_argument("--dry-run", action="store_true")
+    p_pdp = prsub.add_parser("delete-preset", help="Delete a user custom preset")
+    p_pdp.add_argument("id")
+    p_pdp.add_argument("--dry-run", action="store_true")
+    p_prof.set_defaults(func=_cmd_profile)
+
+    # web
+    p_web = sub.add_parser("web", help="Launch zero-dependency Local Web UI dashboard (accessible from laptop or iPad)")
+    p_web.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_web.add_argument("--port", type=int, default=DEFAULT_WEB_PORT, help=f"TCP port (default: {DEFAULT_WEB_PORT})")
+    p_web.add_argument("--lan", action="store_true", help="Bind to 0.0.0.0 with auto-PIN + QR code for iPad browser access")
+    p_web.add_argument("--pin", help="Custom access PIN/token required for /api/* requests")
+    p_web.set_defaults(func=_cmd_web)
 
     # completion
     p_cmp = sub.add_parser("completion", help="Print shell completion script (bash, zsh, or fish)")

@@ -14,6 +14,7 @@ from moonpad.doctor import run_doctor
 from moonpad.hardware import detect_desktop_environment
 from moonpad.layout import VALID_POSITIONS, VALID_ROTATIONS, select_layout_backend
 from moonpad.presets import PRESETS, resolve_preset
+from moonpad.profiles import custom_presets_from_config, list_profiles
 from moonpad.sunshine import detect_sunshine_service, sunshine_service_active, tailscale_ipv4
 from moonpad.usb import discover_usb_interfaces
 from moonpad.virtual_display import select_virtual_backend
@@ -48,7 +49,8 @@ class TuiController:
 
     @classmethod
     def from_config(cls, cfg: MoonpadConfig) -> "TuiController":
-        ids = ["auto", *PRESETS.keys()]
+        custom = custom_presets_from_config(cfg)
+        ids = ["auto", *PRESETS.keys(), *custom.keys()]
         if cfg.preset not in ids:
             ids.append(cfg.preset)
         return cls(
@@ -60,6 +62,25 @@ class TuiController:
             audio=cfg.audio if cfg.audio in VALID_AUDIO_MODES else "auto",
             preset_ids=ids,
         )
+
+    def apply_workflow_profile(self, cfg: MoonpadConfig, index_step: int = 1) -> str:
+        profs = list_profiles(cfg)
+        if not profs:
+            return ""
+        cur_idx = getattr(self, "_profile_idx", -1)
+        nxt = (cur_idx + index_step) % len(profs)
+        self._profile_idx = nxt
+        p = profs[nxt]
+        self.preset = p.preset
+        if p.preset not in self.preset_ids:
+            self.preset_ids.append(p.preset)
+        self.position = p.position
+        self.rotate = p.rotate
+        self.scale = p.scale
+        self.hdr = p.hdr
+        self.audio = p.audio
+        self.status_message = f"Loaded workflow profile '{p.id}': {p.description}"
+        return p.id
 
     def cycle_preset(self, step: int = 1) -> str:
         idx = self.preset_ids.index(self.preset) if self.preset in self.preset_ids else 0
@@ -146,6 +167,8 @@ class TuiController:
                 self.toggle_hdr()
             elif ch in ("a", "A"):
                 self.cycle_audio()
+            elif ch in ("w", "W"):
+                self.apply_workflow_profile(MoonpadConfig.load())
             elif ch in ("s", "S"):
                 self.status_message = actions.save_config(self)
         except Exception as exc:  # noqa: BLE001
@@ -253,7 +276,7 @@ def _draw_dashboard(stdscr, ctrl: TuiController, cfg: MoonpadConfig) -> None:
     row += 1
     _safe_addstr(stdscr, row, 4, "[1] Extended   [2] Tablet Only   [3] Mirror   [0] Off")
     row += 1
-    _safe_addstr(stdscr, row, 4, "[s] Save Defaults   [d] System Doctor   [q] Quit")
+    _safe_addstr(stdscr, row, 4, "[w] Cycle Workflow Profile   [s] Save Defaults   [d] Doctor   [q] Quit")
 
     msg_row = max(row + 2, h - 2)
     msg_attr = red if ctrl.status_message.startswith("ERROR:") else green
